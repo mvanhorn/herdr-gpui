@@ -1,6 +1,6 @@
 //! All of Sheprd in a window Moonframe lays out from `moonframe/app/main.luau`:
-//! the `moonframe` feature, on by default. A build with it opens this window
-//! on a plain launch unless the user chose the classic one; see [`wanted`].
+//! release builds include the `moonframe` feature. A plain launch opens this
+//! window when the user opts in. See [`wanted`].
 //! Release builds run the layout compiled into the binary; `moonframe-studio`
 //! reads it from this checkout instead, so saving a file reloads it.
 
@@ -22,6 +22,8 @@ use {
     },
 };
 
+mod details;
+mod native_region;
 mod theme;
 
 /// Moonframe's name for the app, which names its folders: `~/.config/sheprd`
@@ -127,6 +129,7 @@ impl Native for Bridge {
 /// The providers state is published through.
 #[derive(Clone)]
 struct Feeds {
+    details_scope: details::Scope,
     load: Feed,
     main: Feed,
     theme: Feed,
@@ -144,6 +147,16 @@ impl Feeds {
     /// Whether every provider has `state`.
     fn offer(&self, last: &mut Published, state: HostedState) -> bool {
         // `palette` is for the toolkit, not mods.
+        let enabled =
+            state.main["moonframe_tools"] == true && state.main["details_visible"] == true;
+        let scope = state.main["workspaces"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["focused"] == true))
+            .and_then(|row| row["local_folder"].as_str())
+            .filter(|path| enabled && std::path::Path::new(path).is_absolute());
+        if let Ok(mut current) = self.details_scope.lock() {
+            *current = scope.map(str::to_owned);
+        }
         let load = self.load.offer(&mut last.load, state.load);
         let main = self.main.offer(&mut last.main, state.main);
         let theme = self.theme.offer(&mut last.theme, state.theme);
@@ -154,6 +167,26 @@ impl Feeds {
 /// What a mod's message to `provider:sheprd` asks for, if anything. A row
 /// on another device names it with `endpoint`; without one the selected
 /// device's is meant.
+fn project_group_action(message: &Data) -> Option<Action> {
+    let field = |key| message.get(key).and_then(Data::as_str);
+    let id = || uuid::Uuid::parse_str(field("id")?).ok();
+    match field("project_group")? {
+        "create" => Some(Action::CreateProjectGroup(field("name")?.to_owned())),
+        "remove" => Some(Action::RemoveProjectGroup(id()?)),
+        "fold" => Some(Action::ToggleProjectGroup(id()?)),
+        "open" => Some(Action::OpenProjectGroup(id()?)),
+        "move" => Some(Action::AssignProjectGroup {
+            workspace: field("workspace")?.to_owned(),
+            group: if message.get("id").is_some() {
+                Some(id()?)
+            } else {
+                None
+            },
+        }),
+        _ => None,
+    }
+}
+
 fn action(message: &Data) -> Option<Action> {
     let text = |key: &str| message.get(key).and_then(Data::as_str).map(str::to_owned);
     let flag = |key: &str| message.get(key).and_then(Data::as_bool);
@@ -215,6 +248,7 @@ fn action(message: &Data) -> Option<Action> {
         .or_else(|| flag("devices_overview").map(|_| Action::DevicesOverview))
         .or_else(|| text("toggle_device").map(Action::ToggleDevice))
         .or_else(|| text("select_device").map(Action::SelectDevice))
+        .or_else(|| project_group_action(message))
         .or_else(|| flag("fold_all").map(Action::FoldAll))
         .or_else(|| flag("toggle_agent_sort").map(|_| Action::ToggleAgentSort))
         .or_else(|| flag("open_build_pr").map(|_| Action::OpenBuildPullRequest))
@@ -297,9 +331,13 @@ pub(crate) fn wanted(args: &[std::ffi::OsString], chosen: impl FnOnce() -> bool)
 /// is read as the first frame's settings are, writing nothing; a file that
 /// does not parse leaves the default, and the app reports it.
 pub(crate) fn chosen() -> bool {
+    // Development, benchmarks and recordings can select it for a single launch.
+    if std::env::var_os("SHEPRD_MOONFRAME").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return true;
+    }
     // A launch from Finder or a desktop launcher may lack the login shell's
     // `XDG_CONFIG_HOME`; without adopting it first, this would read another
-    // folder's settings and miss `moonframe_window = false`. Both startups
+    // folder's settings and miss the user's window preference. Both startups
     // adopt it again, which then finds it already set.
     crate::login_env::adopt_config_home();
     let kept = crate::config::Config::load_startup().map_or_else(
@@ -344,7 +382,9 @@ pub(crate) fn run() -> ExitCode {
     let (actions, received) = bounded(ACTION_QUEUE);
     // One is enough: a wake only says to look.
     let (wake, woken) = bounded(1);
+    let details = details::Details::default();
     let feeds = Feeds {
+        details_scope: details.scope.clone(),
         load: Feed::new(wake.clone()),
         main: Feed::new(wake.clone()),
         theme: Feed::new(wake.clone()),
@@ -390,6 +430,7 @@ pub(crate) fn run() -> ExitCode {
         // Sheprd's log file, which its Logs window reads, beside stderr.
         .log_layer(crate::embed::log_layer())
         .native("sheprd", move || bridge.clone())
+        .native("sheprd_details", move || details.clone())
         .native("sheprd_load", move || load.clone())
         .native("sheprd_theme", move || theme.clone())
         .view("sheprd", move |init: &ViewInit, window, cx| {
@@ -423,16 +464,23 @@ impl SheprdRegion {
         let name = init.props().get("region").and_then(Data::as_str);
         let region = match name {
             Some("activity") => Some(Region::ActivityBar),
+            Some("activity_editor") => Some(Region::ActivityBarWithEditor),
+            Some("worktrees") => Some(Region::Worktrees),
+            Some("agents") => Some(Region::Agents),
+            Some("sidebar_actions") => Some(Region::SidebarActions),
+            Some("build") => Some(Region::Build),
             Some("devices") => Some(Region::Devices),
+            Some("full_header") => Some(Region::FullHeader),
             Some("header") => Some(Region::Header),
             Some("sidebar") => Some(Region::Sidebar),
+            Some("sidebar_title") => Some(Region::SidebarTitle),
             Some("status") => Some(Region::StatusBar),
             Some("titlebar") => Some(Region::TitleBar),
             _ => None,
         };
         let view = match region {
             Some(region) => host.region(region, cx),
-            None => host.main(),
+            None => host.layout_main(name == Some("body"), cx),
         };
         #[cfg(feature = "integration-test")]
         if region.is_none() {
@@ -446,10 +494,15 @@ impl SheprdRegion {
                 if last.replace(sizes) != Some(sizes) {
                     messenger.send(Data::map([
                         ("activity_bar", f64::from(sizes.activity_bar).into()),
+                        ("build", f64::from(sizes.build).into()),
                         ("devices", f64::from(sizes.devices).into()),
+                        ("full_header", sizes.full_header.into()),
                         ("header", f64::from(sizes.header).into()),
                         ("height", f64::from(sizes.height).into()),
                         ("left", f64::from(sizes.left).into()),
+                        ("sidebar_region", sizes.sidebar_region.into()),
+                        ("zen", sizes.zen.into()),
+                        ("sidebar_title", f64::from(sizes.sidebar_title).into()),
                         ("status_bar", f64::from(sizes.status_bar).into()),
                         ("titlebar", f64::from(sizes.titlebar).into()),
                     ]));
@@ -564,7 +617,7 @@ fn publish_state(
     cx.spawn_in(window, async move |_, cx| {
         let mut follow = theme::Follow::default();
         let mut last = Published::default();
-        let mut stamp: Option<Stamp> = None;
+        let mut stamp: Option<(Stamp, u64)> = None;
         let mut refresh = Instant::now() + REFRESH;
         loop {
             let wait = refresh.saturating_duration_since(Instant::now());
@@ -583,7 +636,11 @@ fn publish_state(
                 refresh = Instant::now() + REFRESH;
             }
             let alive = cx.update(|_, cx| {
-                let now = host.stamp(cx);
+                let now = (
+                    host.stamp(cx),
+                    cx.try_global::<crate::sidebar::hosted::project_groups::Groups>()
+                        .map_or(0, |groups| groups.revision()),
+                );
                 if due || stamp.as_ref() != Some(&now) {
                     let state = host.state(cx);
                     follow.apply(&state.palette, cx);
@@ -639,11 +696,14 @@ impl Render for SheprdRegion {
             )
         });
         // `Terminal` keeps Moonframe's Escape off: it belongs to the terminal.
-        div()
-            .key_context(TERMINAL_CONTEXT)
-            .size_full()
-            .child(self.view.clone())
-            .children(overlay)
+        native_region::NativeRegion(
+            div()
+                .key_context(TERMINAL_CONTEXT)
+                .size_full()
+                .child(self.view.clone())
+                .children(overlay)
+                .into_any_element(),
+        )
     }
 }
 

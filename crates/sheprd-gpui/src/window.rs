@@ -8,6 +8,8 @@ mod annotate;
 mod announcement;
 mod app_tab;
 mod backdrop;
+mod backend_label;
+mod body;
 pub(crate) mod chrome_focus;
 pub(crate) mod clipboard;
 #[cfg(target_os = "macos")]
@@ -19,6 +21,7 @@ mod construct;
 mod copy_mode;
 mod device_themes;
 mod double_shift;
+mod edge_light;
 pub(crate) mod file_drop;
 mod file_links;
 pub(crate) use file_links::FileLink;
@@ -210,7 +213,7 @@ pub(crate) struct SheprdWindow {
     pub(crate) deliveries: crate::agent_notes::Deliveries,
     /// Whether the details pane a hosting layout draws beside the main view
     /// is open; its toggle ends the title bar while hosted.
-    pub(crate) details_visible: bool,
+    pub(crate) details_position: preferences::DetailsPosition,
     /// A press on a device's header that may lift it for reordering.
     pub(crate) device_drag: Option<sidebar::DeviceDrag>,
     /// The devices the sidebar lists.
@@ -265,6 +268,9 @@ pub(crate) struct SheprdWindow {
     /// Another app's window holds this view, and draws the sidebar, status bar
     /// and overlays as regions of its own; see `host_regions`.
     pub(crate) hosted: bool,
+    /// A split-header host draws the standalone title bar above all its columns.
+    /// None keeps the standalone bar in the main view for older layouts.
+    pub(crate) hosted_full_header: Option<bool>,
     /// The sidebar row the pointer is resting on, waiting to open its menu.
     pub(crate) hover: Option<sidebar::HoverRest>,
     /// The menu that resting opened, which the pointer closes by leaving it.
@@ -308,6 +314,8 @@ pub(crate) struct SheprdWindow {
     pub(crate) local_error: Option<String>,
     /// Every port this computer's user listens on, for the Ports section.
     pub(crate) local_ports: crate::local_ports::LocalPorts,
+    /// The Ports section's search field.
+    pub(crate) local_ports_search: crate::local_ports::LocalPortsSearch,
     /// Draws the moving status marks the sidebar and the tab strip reserve
     /// room for; see `mark_layer`.
     pub(crate) mark_layer: Entity<crate::mark_layer::MarkLayer>,
@@ -315,6 +323,8 @@ pub(crate) struct SheprdWindow {
     /// Where the IME's caret or converted clause is within `marked`, in
     /// UTF-16; `None` puts the caret after it.
     pub(crate) marked_selection: Option<std::ops::Range<usize>>,
+    /// The activity bar's Memory section: per-repository agent memory.
+    pub(crate) memory: crate::memory::State,
     pub(crate) menu: menu::MenuState,
     /// Starts as `config.show_menu_bar`; Toggle Menu Bar flips it for the
     /// session, and a reload that changes the setting applies it again.
@@ -491,6 +501,9 @@ pub(crate) struct SheprdWindow {
     pub(crate) wheel: WheelAccumulator,
     /// A press on a workspace row that may lift it for reordering.
     pub(crate) workspace_drag: Option<sidebar::WorkspaceDrag>,
+    /// Cached worktree task context files (`herdr/context.json`) for checkouts
+    /// created from a PR or issue.
+    pub(crate) worktree_origins: crate::space_origin::WorktreeOriginCache,
     /// The worktree script being located, read, trusted, or opened.
     pub(crate) worktree_script: Option<crate::worktree_scripts::Job>,
     /// Files dropped on a WSL pane whose paths are still being mapped; input
@@ -606,6 +619,9 @@ impl SheprdWindow {
         if self.chat_rail_width.chosen().is_none() {
             self.chat_rail_width.restore(chrome.chat_rail_width);
         }
+        if self.details_position == preferences::DetailsPosition::Initial {
+            self.details_position = chrome.details_position;
+        }
         if self.review_files_width.chosen().is_none() {
             self.review_files_width.restore(chrome.review_files_width);
         }
@@ -628,6 +644,8 @@ impl SheprdWindow {
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.updater.set_channel(self.config.updates.channel);
+        self.updater
+            .set_auto_update(self.config.updates.auto_update);
         if self.updater.poll() {
             match self.updater.commit_restart() {
                 Ok(true) => {
@@ -777,10 +795,14 @@ impl SheprdWindow {
         if self.poll_gitlab_avatars() {
             cx.notify();
         }
-        if self.update_workspace_pr() {
+        let closed_pr_inputs = self.closed_project_pr_inputs(cx);
+        if self.update_workspace_pr_with_closed(&closed_pr_inputs)
+            | self.sync_closed_project_prs(cx)
+        {
             cx.notify();
         }
         self.publish_remote_pull_requests(cx);
+        self.publish_remote_browser_tabs(cx);
         self.publish_github_account(cx);
         self.sync_remote_hosts(window, cx);
         self.reach_device_tags(cx);
@@ -788,6 +810,9 @@ impl SheprdWindow {
         self.update_merged_cleanup(window, cx);
         self.follow_removed_front(cx);
         if self.update_git() {
+            cx.notify();
+        }
+        if self.follow_changes_panel(cx) {
             cx.notify();
         }
         if self.update_usage(cx) {
@@ -798,6 +823,7 @@ impl SheprdWindow {
         self.poll_overview(cx);
         self.poll_security(cx);
         self.poll_traces(cx);
+        self.poll_memory(cx);
         self.poll_automations(cx);
         self.poll_remote_updates(window, cx);
         if self.update_system_load() {

@@ -6,7 +6,11 @@ use sheprd_client::herdr::AgentKind;
 fn traces_commands_and_their_options() {
     assert_eq!(
         parse(args(&["traces", "exchange"])),
-        Ok(Parsed::Traces(Command::Exchange))
+        Ok(Parsed::Traces(Command::Exchange { stream: false }))
+    );
+    assert_eq!(
+        parse(args(&["traces", "exchange", "--stream"])),
+        Ok(Parsed::Traces(Command::Exchange { stream: true }))
     );
     assert_eq!(
         parse(args(&["traces", "peers", "--json"])),
@@ -46,6 +50,19 @@ fn traces_commands_and_their_options() {
         Ok(Parsed::Traces(Command::Activity {
             days: DEFAULT_DAYS,
             json: false
+        }))
+    );
+    assert_eq!(
+        parse(args(&[
+            "traces", "overlap", "--agent", "codex", "--host", "box", "--days", "7", "--at", "42",
+            "--json"
+        ])),
+        Ok(Parsed::Traces(Command::Overlap {
+            days: 7,
+            agent: Some(AgentKind::Codex),
+            host: Some("box".into()),
+            at: Some(42),
+            json: true
         }))
     );
     assert_eq!(parse(args(&["traces", "--help"])), Ok(Parsed::Help));

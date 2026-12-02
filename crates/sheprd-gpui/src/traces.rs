@@ -14,6 +14,7 @@ mod chart;
 mod detail;
 mod host_filter;
 pub(crate) mod model;
+mod overlap;
 mod replication;
 pub(crate) mod service;
 mod view;
@@ -47,6 +48,7 @@ pub(crate) enum Detail {
 
 /// The section's own state, made the first time it shows.
 pub(crate) struct Page {
+    overlap: overlap::Panel,
     activity: Option<Result<Vec<sheprd_traces::Activity>, std::sync::Arc<sheprd_traces::Error>>>,
     activity_task: Option<Task<()>>,
     activity_dirty: bool,
@@ -105,6 +107,7 @@ impl SheprdWindow {
         self.ensure_traces_page(cx);
         if let Some(page) = &mut self.traces.page {
             page.filter.scope = filter;
+            page.overlap.reset();
             page.selected = None;
             page.detail = None;
             page.load = None;
@@ -154,6 +157,7 @@ impl SheprdWindow {
             cx.notify();
         });
         self.traces.page = Some(Page {
+            overlap: Default::default(),
             activity: None,
             activity_task: None,
             activity_dirty: false,
@@ -174,6 +178,7 @@ impl SheprdWindow {
     pub(crate) fn poll_traces(&mut self, cx: &mut Context<Self>) {
         if self.activity_section() == Some(ActivityPanel::Traces) {
             self.ensure_traces_page(cx);
+            self.poll_overlap(cx);
             if self.traces.page.as_ref().is_some_and(|page| {
                 (page.activity.is_none() || page.activity_dirty) && page.activity_task.is_none()
             }) {
@@ -223,6 +228,7 @@ impl SheprdWindow {
     /// Reads `session`'s events off the UI thread. A reload keeps the events
     /// shown until the new ones arrive, so a live session does not flicker.
     fn load_trace_events(&mut self, session: String, fresh: bool, cx: &mut Context<Self>) {
+        let readers = cx.try_global::<Service>().and_then(Service::read_pool);
         let Some(page) = &mut self.traces.page else {
             return;
         };
@@ -232,8 +238,16 @@ impl SheprdWindow {
         }
         let wanted = session.clone();
         let read = cx.background_executor().spawn(async move {
+            if let Some(readers) = readers {
+                return Ok(readers
+                    .with_read_only(|store| store.events(&session, 0, DETAIL_EVENTS))?
+                    .unwrap_or_default());
+            }
             let path = sheprd_traces::path().ok_or(sheprd_traces::Error::NoStateDirectory)?;
-            sheprd_traces::Store::open(&path)?.events(&session, 0, DETAIL_EVENTS)
+            match sheprd_traces::Store::open_read_only(&path)? {
+                Some(store) => store.events(&session, 0, DETAIL_EVENTS),
+                None => Ok(Vec::new()),
+            }
         });
         page.load = Some(cx.spawn(async move |this, cx| {
             let events = read.await;

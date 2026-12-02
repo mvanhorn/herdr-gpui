@@ -46,6 +46,7 @@ fn nothing_shows_unless_a_turn_runs() {
 #[core::prelude::v1::test]
 fn it_says_what_the_agent_is_doing() {
     let prompt = EntryKind::User {
+        guest: None,
         text: "Fix it".into(),
         files: 0,
         note: None,
@@ -118,6 +119,7 @@ fn tool(kind: ToolKind, title: &str, status: ToolStatus) -> Tool {
 
 fn prompt() -> EntryKind {
     EntryKind::User {
+        guest: None,
         text: "Fix it".into(),
         files: 0,
         note: None,
@@ -295,4 +297,101 @@ fn a_list_that_fits_hides_nothing() {
         .map(|index| step(&format!("step {index}"), ToolStatus::InProgress))
         .collect();
     assert_eq!(Steps::of(&working(entries), 0).hidden, 0);
+}
+
+#[core::prelude::v1::test]
+fn quiet_turn_after_assistant_reply_shows_waiting_instead_of_writing() {
+    let transcript = working(vec![
+        prompt(),
+        EntryKind::Agent {
+            text: "Done.".into(),
+        },
+        EntryKind::Notice {
+            answers: Vec::new(),
+            details: None,
+            level: sheprd_chat_protocol::NoticeLevel::Info,
+            text: "Still waiting.".into(),
+        },
+    ]);
+    let fresh = Working::of_at(&transcript, 10_000 + QUIET_WRITING_MS - 1, Some(10_000)).unwrap();
+    assert_eq!(fresh.phase, Phase::Writing);
+    assert_eq!(fresh.doing, "Writing");
+
+    let quiet = Working::of_at(&transcript, 10_000 + QUIET_WRITING_MS, Some(10_000)).unwrap();
+    assert_eq!(quiet.phase, Phase::Working);
+    assert_eq!(quiet.doing, "Waiting for background work");
+}
+
+#[core::prelude::v1::test]
+fn a_step_that_waits_says_what_for_how_often_and_how_far_along() {
+    let bare = |text: &str| text.replace(['\u{2068}', '\u{2069}'], "");
+    let mut wait = tool(
+        ToolKind::Execute,
+        "`for i in $(seq 1 9); do sleep 60; gh pr checks 1827 | grep -q pending || break; done`",
+        ToolStatus::InProgress,
+    );
+    wait.started_ms = Some(1_000);
+    let transcript = working(vec![prompt(), EntryKind::Tool(wait)]);
+    let working = Working::of(&transcript, 1_000 + 270_000).unwrap();
+    assert_eq!(working.phase, Phase::Polling);
+    assert_eq!(bare(&working.doing), "Waiting for CI checks on #1827");
+    assert_eq!(bare(working.step.as_deref().unwrap()), "4m 30s of 9m");
+    let wait_row = working.wait.unwrap();
+    assert_eq!(bare(wait_row.cadence.as_deref().unwrap()), "every 1m");
+    assert_eq!(wait_row.progress, Some(500));
+
+    // Past its bound, it says how long it has run, with no bar.
+    let over = Working::of(&transcript, 1_000 + 600_000).unwrap();
+    assert_eq!(bare(over.step.as_deref().unwrap()), "10m 0s");
+    assert_eq!(over.wait.unwrap().progress, None);
+
+    // Waiting on the user, nothing says how it checks.
+    let asked = Working::of(&transcript, 2_000)
+        .unwrap()
+        .waiting(ChatInput::Composer);
+    assert_eq!(asked.phase, Phase::Waiting);
+    assert_eq!(asked.wait, None);
+}
+
+#[core::prelude::v1::test]
+fn an_ordinary_command_still_runs() {
+    let transcript = working(vec![
+        prompt(),
+        step("`cargo test -p sheprd-gpui`", ToolStatus::InProgress),
+    ]);
+    let working = Working::of(&transcript, 0).unwrap();
+    assert_eq!(working.phase, Phase::Running);
+    assert_eq!(working.wait, None);
+}
+
+#[core::prelude::v1::test]
+fn a_wait_below_the_first_line_is_read_from_the_whole_command() {
+    let whole = "export GH_TOKEN=\"$(gh auth token)\"\nfor i in $(seq 1 9); do\n  sleep 60\n  gh pr checks 1827\ndone";
+    // As the bridges title a command of many lines.
+    let mut wait = tool(
+        ToolKind::Execute,
+        "`export GH_TOKEN=\"$(gh auth token)\"` (+4 more lines)",
+        ToolStatus::InProgress,
+    );
+    wait.content = vec![ToolContent::Text { text: whole.into() }];
+    assert_eq!(command(&wait), whole);
+    let transcript = working(vec![prompt(), EntryKind::Tool(wait.clone())]);
+    assert_eq!(Working::of(&transcript, 0).unwrap().phase, Phase::Polling);
+
+    // Output in place of the command is not read as it.
+    wait.content = vec![ToolContent::Text {
+        text: "sleep 60\nok".into(),
+    }];
+    assert_eq!(command(&wait), "export GH_TOKEN=\"$(gh auth token)\"");
+    wait.content.clear();
+    assert_eq!(command(&wait), "export GH_TOKEN=\"$(gh auth token)\"");
+    // A one-line command keeps its ticks off.
+    assert_eq!(
+        command(&tool(
+            ToolKind::Execute,
+            "`sleep 60`",
+            ToolStatus::InProgress
+        )),
+        "sleep 60"
+    );
 }

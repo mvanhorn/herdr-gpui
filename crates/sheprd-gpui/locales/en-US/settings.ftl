@@ -60,12 +60,44 @@ settings-unit-seconds = s
 # A host with no colour of its own, in place of a colour's hex code.
 settings-swatch-none = none
 
-## Groups of pages in the section list.
+## Top-level panes in the macOS-style Settings sidebar.
 
-settings-group-appearance = Appearance
-settings-group-behaviour = Behaviour
-settings-group-connect = Connect
-settings-group-advanced = Advanced
+settings-pane-appearance = Appearance
+settings-pane-workspace = Workspace
+settings-pane-agents = Agents & chat
+settings-pane-code = Code & tools
+settings-pane-cloud = Cloud & VMs
+settings-pane-remote = Remote & fleet
+
+## Navigation, search filters, drill-downs, and live preview.
+
+settings-nav-back = Back
+settings-nav-forward = Forward
+settings-filter-all = All
+settings-filter-modified = Modified
+settings-filter-herdr = Herdr
+settings-filter-sheprd = Sheprd
+settings-filter-clear = Clear filter
+settings-search-open = Open
+settings-search-results-count = { $count } matching settings
+settings-drill-typography = Typography
+settings-drill-surfaces = Surfaces & chrome
+settings-drill-agents-more = Voice & shortcuts
+settings-drill-ecosystem = Ecosystem
+settings-drill-local-vms = Local virtualization
+settings-drill-cloud-providers = Cloud providers
+settings-drill-fleet = Multi-machine fleet
+settings-badge-on = { $count } on
+settings-badge-live = Live
+settings-badge-off = Off
+settings-preview-title = Live preview
+settings-preview-host = This Mac
+settings-preview-workspace = Workspace
+settings-preview-worktree = feature-branch
+settings-preview-agent = Agent · working
+settings-preview-terminal = Terminal ready
+settings-preview-status-ready = Ready
+settings-preview-status-load = CPU 18% · RAM 14G
 
 ## Pages, and the line under each page's title.
 
@@ -84,7 +116,9 @@ settings-section-plugins = Plugins
 settings-section-cloud-devices = Cloud devices
 settings-section-machines = Virtual Macs
 settings-section-remote-control = Remote control
+settings-section-labs = Labs
 settings-section-configuration = Configuration
+settings-lead-general = Language, scrolling, clipboard, worktrees, and updates.
 settings-lead-theme = Hover a theme to try it in the app; click to keep it.
 settings-lead-sidebar = Changes apply to every open window immediately.
 settings-lead-indicators = How agent status shows in the sidebar, tabs and the collapsed rail. Working always moves; reduced motion holds it still.
@@ -94,9 +128,10 @@ settings-lead-status-bar = Which items the bottom bar shows, and how compactly.
 settings-lead-code = Review code and diffs beside your terminals through a Visual Studio Code server.
 settings-lead-integrations = Agents Herdr can launch and track.
 settings-lead-plugins = Show what your plugins report in the sidebar.
-settings-lead-cloud-devices = Create machines from your cloud accounts and use them as devices.
+settings-lead-cloud-devices = Enable cloud providers, configure accounts, and manage virtual Macs.
 settings-lead-machines = Macs that run inside tabs. Each keeps running with its tab closed until you suspend it, and quitting saves it.
 settings-lead-remote-control = Lets your phone use this computer: chats, terminals, and notifications, over your network, Tailscale, or a relay. Fleet runs on it.
+settings-lead-labs = Experimental and developer features, separated from everyday settings.
 settings-lead-configuration = Files behind these settings. Saved edits reload automatically.
 
 ## Rows, in catalog order: each title, then its description.
@@ -129,6 +164,8 @@ settings-sidebar-device-footer = Device footer
 settings-sidebar-device-footer-description = The device picker and its buttons. Auto shows it with two or more devices.
 settings-sidebar-change-counts = Change counts
 settings-sidebar-change-counts-description = The +added/-deleted lines under a worktree: its pull request's, or its uncommitted changes against HEAD.
+settings-sidebar-show-changes-panel = Show Changed panel
+settings-sidebar-show-changes-panel-description = Keep the focused project's uncommitted file list beside the terminals.
 settings-sidebar-show-agents = Show agents
 settings-sidebar-show-agents-description = List running agents in the sidebar.
 settings-sidebar-agents-placement = Agents placement
@@ -195,14 +232,14 @@ settings-general-browser-skill = Teach local agents to use browser tabs
 settings-general-browser-skill-description = Installed in ~/.claude and ~/.agents, kept up to date.
 settings-general-launch-at-login = Launch at login
 settings-general-launch-at-login-description = Open Sheprd when you sign in to Windows.
+settings-general-auto-update = Automatically install updates
+settings-general-auto-update-description = Downloads, installs, and restarts Sheprd when a new release is available. Terminals and agents keep running.
 settings-general-update-beta = Install beta releases
 settings-general-update-beta-description = Betas ship before they are promoted to stable. Turning this off never downgrades; Homebrew installations update in place while it is on.
 settings-tabs-layout = Tab layout
 settings-tabs-layout-description = How tab strips draw their tabs. Also under View > Tab Layout.
 settings-tabs-agent-title = Show agent titles on tabs
 settings-tabs-agent-title-description = A tab with no name of its own shows its agent's terminal title in place of its number.
-settings-tabs-herdr-2 = New terminals use Herdr 2
-settings-tabs-herdr-2-description = New tabs on this computer run in herdr-core, with native split panes. Herdr 1 tabs keep running beside them.
 settings-tabs-position = Position
 settings-tabs-hide-single = Hide with a single tab
 settings-tabs-confirm-tab = Confirm before closing a tab
@@ -212,22 +249,32 @@ settings-tabs-undo-close = Undo closing a tab
 settings-tabs-undo-close-description = A closed terminal tab keeps running, hidden, for 10 seconds, or as long as `seconds` in [undo_close_tab] says. Reopen Closed Tab brings back the same tab, its programs still running. Other clients of the daemon list it until then.
 settings-tabs-focus-follows-mouse = Focus follows mouse
 settings-tabs-focus-follows-mouse-description = The pointer chooses the active pane within a split terminal tab.
-settings-tabs-herdr-2-scrollback = Herdr 2 scrollback
-settings-tabs-herdr-2-scrollback-description = Lines of output each Herdr 2 terminal keeps to scroll back through. Terminals opened from now on use the new size.
+settings-tabs-herdr-2-scrollback = Terminal scrollback
+settings-tabs-herdr-2-scrollback-description = Lines of output each Herdr 2 or tmux terminal keeps to scroll back through. Terminals opened from now on use the new size.
 # $lines is a number of lines of terminal output.
 settings-tabs-herdr-2-scrollback-lines = { $lines }
 settings-tabs-pane-history = Restore Herdr 1 scrollback after it restarts
-settings-tabs-pane-history-description = Experimental. Herdr 1 saves pane output to session-history.json and replays it when its daemon restarts. Herdr 2 needs no setting: herdr-core keeps its terminals running, so they come back with their output, up to the Herdr 2 scrollback above.
+settings-tabs-pane-history-description = Experimental. Herdr 1 saves pane output to session-history.json and replays it when its daemon restarts. Herdr 2 needs no setting: herdr-core keeps its terminals running, so they come back with their output, up to the Terminal scrollback above.
 settings-chat-layout = Chat layout
 settings-chat-layout-description = How chat views draw messages and the composer: on a timeline, as bubbles like Claude's app, as Claude Code's terminal screen, as a document, as one card per turn, as Messages bubbles, or in one quiet column like iA Writer. The button in a chat's header steps through them too.
 settings-chat-full-width = Full-width chat
 settings-chat-full-width-description = Use all available space for messages and the composer.
 settings-chat-width = Chat width
 settings-chat-width-description = Maximum reading width in logical pixels. Narrow windows fit automatically.
+settings-chat-agents = Agents offered
+settings-chat-agents-description = Which installed agents the chat launchers, the composer's agent menu, and the new worktree dialog offer. Turn off the ones you do not use; at least one stays on. A chat started by name, as with sheprd chat new, still starts.
 settings-chat-launcher = Chat launcher
 settings-chat-launcher-description = Where tab strips offer a one-click chat with each installed agent. "+" keeps opening a terminal tab in every placement.
 settings-chat-auto-convert = Open new agents as chats
 settings-chat-auto-convert-description = Move each Claude, Codex, Copilot, or OpenCode agent started in a terminal, by you or another tool, into a chat once it has been idle for a few seconds. Agents already running, those you type into, and chats moved back stay in their terminals.
+settings-chat-message-effects = Message effects
+settings-chat-message-effects-description = Play bubble and screen effects in agent replies. Turn off to show invisible ink as ordinary text and hide replay links.
+settings-chat-agent-modals = Persistent window modals
+settings-chat-agent-modals-description = Let agents show persistent modals, runbooks, mini-diffs, secret prompts, and spotlights over this Sheprd window until dismissed or resolved.
+settings-chat-global-modals = Global always-on-top alerts
+settings-chat-global-modals-description = Let urgent agent blockers (such as YubiKey touch or 2FA prompts) float above every app and Space without stealing keyboard focus.
+settings-chat-progress-pill = Floating progress pill
+settings-chat-progress-pill-description = Show an always-on-top mini progress pill during long agent runs that morphs into an urgent alert when blocked.
 settings-chat-glide = Smooth chat scrolling
 settings-chat-glide-description = Scroll smoothly to a reply's new text as it streams in. Off, the chat jumps to it as each chunk lands.
 settings-chat-wrap-code = Wrap code
@@ -237,6 +284,18 @@ settings-chat-code-line-numbers-description = Code blocks show each line's numbe
 settings-chat-code-stripes = Alternate code line colors
 settings-chat-code-stripes-description = Every second line of a code block takes a slightly different background, so a wrapped line reads as one line.
 settings-chat-render-html = HTML blocks
+settings-chat-long-paste = Attach long pastes as files
+settings-chat-long-paste-description = A paste into the composer that reaches either limit below is saved as a .txt file and attached, so the agent receives it as a file rather than as part of your message. Off, every paste goes in as text.
+settings-chat-long-paste-chars = Paste character limit
+settings-chat-long-paste-chars-description = A paste of at least this many characters attaches as a file.
+settings-chat-long-paste-lines = Paste line limit
+settings-chat-long-paste-lines-description = A paste of at least this many lines attaches as a file.
+settings-chat-long-message = Show long messages as files
+settings-chat-long-message-description = A message you sent that reaches either limit below shows in the chat as a Message.txt button that opens it. The agent receives the full text either way. Off, every message shows as text.
+settings-chat-long-message-chars = Message character limit
+settings-chat-long-message-chars-description = A message of at least this many characters shows as a file.
+settings-chat-long-message-lines = Message line limit
+settings-chat-long-message-lines-description = A message of at least this many lines shows as a file.
 settings-chat-render-html-description = How an agent's HTML block starts out: Always loads its page without a click, Never shows its code, and Default shows a card that loads the page when clicked. Each block's button still switches between its page and its code.
 settings-code-mode = VS Code server
 settings-code-mode-description = Start VS Code automatically, or use the address of a server you run.
@@ -290,3 +349,10 @@ settings-config-reload = Reload configuration
 settings-config-reload-description = Re-reads both files. Does not restart the daemon.
 
 settings-agent-guide-dismiss = Dismiss agent guidance
+
+settings-tabs-terminal-backend = Terminal backend
+settings-tabs-backend-herdr = Herdr 1
+settings-tabs-backend-core = Herdr 2
+settings-tabs-backend-tmux = tmux
+
+settings-section-voice = Voice

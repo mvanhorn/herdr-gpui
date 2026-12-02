@@ -8,6 +8,7 @@
 mod automation;
 mod local_ports;
 mod mute;
+mod pause;
 mod ports;
 mod pr;
 mod security;
@@ -49,9 +50,18 @@ pub(super) fn serve(
         HostOp::Select { id } => in_free_window(caller, cx, |view, _, cx| {
             select(view, &id, |view, id| view.select_endpoint(id, cx))
         }),
+        HostOp::Pause { host, paused } => {
+            return pause::run(call.caller, &host, paused, incoming, watches, cx);
+        }
+        HostOp::PauseTag { tag, paused } => {
+            return pause::run_tag(call.caller, &tag, paused, incoming, watches, cx);
+        }
         HostOp::Tag { id, tags } => in_window(caller, cx, |view, _, cx| tag(view, &id, tags, cx)),
-        HostOp::Update { host } => in_window(caller, cx, |view, window, cx| {
+        HostOp::Update { host } => in_free_window(caller, cx, |view, window, cx| {
             update::ask(view, caller, host.as_deref(), window, cx)
+        }),
+        HostOp::UpdateAll => in_free_window(caller, cx, |view, window, cx| {
+            update::ask_all(view, window, cx)
         }),
         HostOp::Pr => in_window(caller, cx, |view, _, _| pr::status(view, caller)),
         HostOp::PrQuota => in_window(caller, cx, |view, _, _| pr::quota(view)),
@@ -149,7 +159,7 @@ impl Place {
         self.index == view.selected_endpoint
     }
 
-    fn snapshot<'a>(&self, view: &'a SheprdWindow) -> Option<&'a ClientShellSnapshot> {
+    pub(super) fn snapshot<'a>(&self, view: &'a SheprdWindow) -> Option<&'a ClientShellSnapshot> {
         let live = if self.selected(view) {
             &view.live
         } else {

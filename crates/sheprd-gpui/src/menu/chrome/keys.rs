@@ -121,6 +121,10 @@ impl SheprdWindow {
             self.remote_pairing_key(event, window, cx);
             return;
         }
+        if self.menu.page == Some(Page::ShareSession) {
+            self.share_session_key(event, window, cx);
+            return;
+        }
         if self.menu.page == Some(Page::DeviceTheme) {
             self.device_theme_key(event, window, cx);
             return;
@@ -393,6 +397,9 @@ impl SheprdWindow {
             }
             "enter" if self.menu.page == Some(Page::PortSignal) => {
                 self.confirm_port_signal(window, cx);
+            }
+            "enter" if self.menu.page == Some(Page::LockUnlock) => {
+                self.confirm_lock_unlock(window, cx);
             }
             "enter" if self.menu.page == Some(Page::RemoteUpdate) => {
                 self.remote_update_enter(window, cx);

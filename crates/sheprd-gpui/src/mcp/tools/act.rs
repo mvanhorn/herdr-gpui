@@ -42,28 +42,26 @@ pub(super) const TOOLS: &[Spec] = &[
     Spec {
         name: "browser_open",
         title: "Show a page",
-        description: "Show the user a web page or a local HTML file (a mockup, an explainer) in a Sheprd browser tab. A local file opened from a Herdr pane goes beside that terminal unless placement says otherwise. The user can annotate it; read their notes with browser_feedback.",
+        description: "Show the user a web page or a local HTML file (a mockup, an explainer) in a Sheprd browser tab. Files and addresses open in a background tab by default. The user can annotate it; read their notes with browser_feedback.",
         effect: Effect::Changes,
         properties: || {
             json!({
                 "target": string("A web address, or a local file's path.", LONG_TEXT),
                 "placement": { "type": "string", "enum": ["tab", "beside"], "description": "A tab of the window, or beside the caller's terminal." },
-                "focus": { "type": "boolean", "description": "Switch the window to the new tab." },
+                "focus": { "type": "boolean", "description": "Switch to the new tab only when the user asks to see it." },
             })
         },
         required: &["target"],
         build: |arguments| {
             Ok(ControlCommand::Browser(BrowserCommand::Open {
                 target: arguments.required_text("target", LONG_TEXT)?,
-                placement: arguments.choice(
-                    "placement",
-                    "tab, beside",
-                    |placement| match placement {
+                placement: arguments
+                    .choice("placement", "tab, beside", |placement| match placement {
                         "tab" => Some(Placement::Tab),
                         "beside" => Some(Placement::Beside),
                         _ => None,
-                    },
-                )?,
+                    })?
+                    .unwrap_or(Placement::Tab),
                 focus: arguments.flag("focus")?,
                 workspace: None,
             }))
@@ -281,10 +279,15 @@ pub(super) const TOOLS: &[Spec] = &[
         title: "Create a worktree",
         description: "Open Sheprd's new-worktree dialog for the caller's workspace, with a branch filled in. The user confirms there.",
         effect: Effect::Changes,
-        properties: || json!({ "branch": string("The new branch's name.", SHORT_TEXT) }),
+        properties: || json!({ "branch": string("The new branch's name.", SHORT_TEXT), "backend": { "type":"string", "enum":["herdr","herdr-core","tmux","t3code"] } }),
         required: &[],
         build: |arguments| {
             Ok(ControlCommand::Worktree(WorktreeCommand::Create {
+                backend: arguments.choice(
+                    "backend",
+                    "herdr, herdr-core, tmux, t3code",
+                    sheprd_backend::WorktreeBackend::parse,
+                )?,
                 branch: arguments.text("branch", SHORT_TEXT)?,
             }))
         },

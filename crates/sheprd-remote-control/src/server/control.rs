@@ -10,6 +10,7 @@ use sheprd_chat_protocol::{read_frame, write_frame};
 use sheprd_client::private_endpoint::Listener;
 use std::{
     io::{BufReader, BufWriter, Write},
+    net::IpAddr,
     path::Path,
     sync::Arc,
     thread,
@@ -17,6 +18,7 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::watch};
 
+pub(super) mod sharing;
 pub(super) mod test_push;
 
 /// How long a client may take to send its request.
@@ -76,6 +78,9 @@ pub(super) fn serve(
                                 (Request::TestPush, Some(runtime)) => {
                                     Response::TestPushed(test_push::answer(&state, runtime))
                                 }
+                                (request, Some(runtime)) if sharing::handles(&request) => {
+                                    sharing::answer(&state, runtime, request)
+                                }
                                 (request, _) => answer(&state, &stop, request),
                             };
                             let mut writer = BufWriter::new(writer);
@@ -109,14 +114,28 @@ pub(crate) fn answer(state: &State, stop: &watch::Sender<bool>, request: Request
             return Response::Done;
         }
         Request::PushStatus => return Response::PushStatus(state.pushes.status(&state.apns)),
-        // `serve` answers it on the daemon's runtime; here there is none.
-        Request::TestPush => {
+        // `serve` answers these on the daemon's runtime; here there is none.
+        Request::TestPush
+        | Request::ShareList
+        | Request::SharePreview { .. }
+        | Request::ShareCreate { .. }
+        | Request::ShareRevoke { .. }
+        | Request::ShareStopAll => {
             return Response::Error {
                 code: ErrorCode::Unsupported,
-                message: "test pushes need the daemon's runtime".into(),
+                message: "this request needs the daemon's runtime".into(),
             };
         }
         Request::Phone(ask) => return Response::Phone(crate::native::drive::answer(state, ask)),
+        Request::VoiceAsks => {
+            return Response::VoiceAsks {
+                asks: state.changes.take_voice(),
+            };
+        }
+        Request::VoiceAnswer { id, answer } => {
+            state.changes.answer_voice(id, answer);
+            return Response::Done;
+        }
         Request::ChangeAsks => {
             let (asks, layout) = state.changes.take(control::ASK_WAIT);
             return Response::ChangeAsks { asks, layout };
@@ -283,12 +302,12 @@ pub(crate) fn answer(state: &State, stop: &watch::Sender<bool>, request: Request
         }),
         Request::HostRevoked(revoke) => state.auth().host_revoked(&revoke).map(|()| Response::Done),
         Request::Enroll(enroll) => state.auth().enroll(&enroll, now).map(|device| {
-            Response::Enrolled(control::hosts::Enrolled {
-                device,
-                computer: state.computer.clone(),
-                fingerprint: state.fingerprint.clone(),
-                origins: state.origins(),
-            })
+            let interfaces = super::addresses::system_interfaces();
+            let pairs: Vec<(&str, IpAddr)> = interfaces
+                .iter()
+                .map(|(name, ip)| (name.as_str(), *ip))
+                .collect();
+            Response::Enrolled(enrolled(state, device, &pairs))
         }),
         Request::HostRelays => Ok(Response::HostRelays {
             jobs: state.auth().take_host_relays(now),
@@ -424,6 +443,24 @@ pub(crate) fn answer(state: &State, stop: &watch::Sender<bool>, request: Request
         }
         Request::Shutdown => {
             stop.send_replace(true);
+            return Response::Done;
+        }
+        Request::BrowserTabs { snapshot } => {
+            if !snapshot.valid() {
+                return Response::Error {
+                    code: ErrorCode::Unsupported,
+                    message: "Invalid browser tabs".into(),
+                };
+            }
+            if snapshot.boot_id != state.hub.layout().boot {
+                return Response::Error {
+                    code: ErrorCode::Other,
+                    message: "The daemon layout changed".into(),
+                };
+            }
+            if state.browser_tabs.borrow().as_ref() != &snapshot {
+                state.browser_tabs.send_replace(Arc::new(snapshot));
+            }
             return Response::Done;
         }
         Request::PullRequests { snapshot } => {
@@ -591,6 +628,26 @@ fn sealed_addresses(state: &State, device: &DeviceId) -> Option<String> {
     Some(crate::auth::encode(&sealed))
 }
 
+/// Builds an `Enrolled` answer from `state`, ranked with `interfaces` as for a
+/// QR (Tailscale, the LAN, then bridges and loopback) and trimmed to
+/// `MAX_ORIGINS` (`Enrolled::valid`), so a host with many Docker bridges drops
+/// the origins a phone is least likely to reach.
+pub(super) fn enrolled(
+    state: &State,
+    device: DeviceId,
+    interfaces: &[(&str, IpAddr)],
+) -> control::hosts::Enrolled {
+    let mut origins = state.origins();
+    super::addresses::with_interfaces(&mut origins, interfaces);
+    origins.truncate(control::hosts::MAX_ORIGINS);
+    control::hosts::Enrolled {
+        device,
+        computer: state.computer.clone(),
+        fingerprint: state.fingerprint.clone(),
+        origins,
+    }
+}
+
 fn status(state: &State) -> Status {
     let layout = state.hub.layout();
     let mut addresses = state.origins();
@@ -608,6 +665,7 @@ fn status(state: &State) -> Status {
         devices: state.auth().devices().len(),
         connected: state.connected().len(),
         github_asks: state.lending.asks.queued(),
+        voice_asks: state.changes.voice_count(),
         relays: state
             .relay
             .as_ref()

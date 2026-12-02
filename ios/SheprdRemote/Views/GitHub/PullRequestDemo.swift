@@ -13,6 +13,10 @@ enum PullRequestDemo {
 
     static let target = PullRequestTarget(host: GitHubHost("github.com")!, owner: "sheprd-labs", repo: "sheprd", number: 1342)
 
+    /// The detail screen opens its "Checked out on" sheet, and for
+    /// `detail-checkout` the form checking it out on another computer.
+    static var opensCheckouts: Bool { mode == "detail-where" || mode == "detail-checkout" }
+
     /// The detail screen opens scrolled to its end for `detail-end`.
     static var anchor: UnitPoint? { mode == "detail-end" ? .bottom : nil }
 
@@ -24,6 +28,15 @@ enum PullRequestDemo {
         else { return nil }
         let files = try? await api.pullRequestFiles(host: target.host, owner: target.owner, repo: target.repo, number: target.number, token: token)
         return PullRequestReading(detail: detail, files: files)
+    }
+
+    static func toggledReactions(
+        _ detail: PullRequestDetail,
+        content: PullRequestDetail.ReactionContent,
+        target: PullRequestTarget
+    ) -> [PullRequestDetail.ReactionGroup]? {
+        guard mode?.hasPrefix("detail") == true, target == Self.target else { return nil }
+        return detail.togglingReaction(content).reactions
     }
 
     static func pullRequest() async -> GitHubPullRequest? {
@@ -43,6 +56,23 @@ enum PullRequestDemo {
         """
         return try? JSONDecoder().decode(Home.Workspace.self, from: Data(json.utf8))
     }()
+
+    /// The demo fleet's workspaces as checkouts of the demo's repository,
+    /// the first computer's first two on its branch, for the "Checked out
+    /// on" sheet.
+    static func computers(_ fleet: [ComputerWorkspaces]) -> [ComputerWorkspaces] {
+        fleet.enumerated().map { index, computer in
+            var computer = computer
+            for slot in computer.workspaces.indices {
+                let onIt = index == 0 && slot < 2
+                if onIt { computer.workspaces[slot].branch = "phone-github-reads" }
+                computer.workspaces[slot].github = Home.GitHubRepository(
+                    host: "github.com", owner: "sheprd-labs", repo: "sheprd", branch: onIt ? "phone-github-reads" : "main"
+                )
+            }
+            return computer
+        }
+    }
 
     static let checks = PullRequestChecks(number: 1342, checks: [
         PullRequestCheck(name: "clippy (linux, all)", state: .failed, job: 1, url: "https://github.com/sheprd-labs/sheprd/actions/runs/1/job/1"),
@@ -118,10 +148,15 @@ enum PullRequestDemo {
         """
         let user = { (login: String) in ["__typename": "User", "login": login] }
         return ["data": ["repository": ["nameWithOwner": "sheprd-labs/sheprd", "pullRequest": [
-            "number": 1342, "title": title, "url": "https://github.com/sheprd-labs/sheprd/pull/1342", "state": "OPEN",
+            "id": "PR_kwDOdemo1342", "number": 1342, "title": title, "url": "https://github.com/sheprd-labs/sheprd/pull/1342", "state": "OPEN",
             "isDraft": false, "reviewDecision": "CHANGES_REQUESTED", "body": body, "createdAt": ago(5 * 3600),
+            "viewerCanReact": true,
+            "reactionGroups": [
+                ["content": "THUMBS_UP", "viewerHasReacted": true, "reactors": ["totalCount": 2]],
+                ["content": "ROCKET", "viewerHasReacted": false, "reactors": ["totalCount": 1]],
+            ],
             "additions": 619, "deletions": 50, "changedFiles": 5, "baseRefName": "main", "headRefName": "phone-github-reads",
-            "author": ["login": "octocat"],
+            "headRepositoryOwner": ["login": "sheprd-labs"], "author": ["login": "octocat"],
             "reviewRequests": ["nodes": [["requestedReviewer": ["__typename": "Team", "slug": "ios", "organization": ["login": "sheprd-labs"]]]]],
             "latestReviews": ["nodes": [
                 ["state": "APPROVED", "author": ["login": "hubot"]],
@@ -166,7 +201,7 @@ struct PullRequestDemoRoot: View {
             NavigationStack { header }.task {
                 if PullRequestDemo.mode == "header" { pullRequest = await PullRequestDemo.pullRequest() }
             }
-        case "detail", "detail-end":
+        case "detail", "detail-end", "detail-where", "detail-checkout":
             NavigationStack {
                 PullRequestDetailScreen(target: PullRequestDemo.target, summary: PullRequestSummary(number: 1342))
             }

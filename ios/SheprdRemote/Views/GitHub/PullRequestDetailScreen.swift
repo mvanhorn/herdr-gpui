@@ -3,11 +3,12 @@ import SheprdRemoteCore
 import SwiftUI
 import UIKit
 
-/// A pull request, read-only: its title and reviewers as chips, the
-/// conversation as GitHub's timeline reads, review comments with their
-/// file and line, and the files it changes, each opening its patch.
-/// Everything comes straight from GitHub; with no token that reads it,
-/// the screen shows what the Changes screen knew and GitHub's page.
+/// A pull request: its title and reviewers as chips, the conversation as
+/// GitHub's timeline reads (with reactions on its description), review
+/// comments with their file and line, and the files it changes, each
+/// opening its patch. Everything comes straight from GitHub; with no token
+/// that reads it, the screen shows what the Changes screen knew and
+/// GitHub's page.
 struct PullRequestDetailScreen: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var phase
@@ -19,6 +20,13 @@ struct PullRequestDetailScreen: View {
     /// that account, and is not shown.
     @State private var held: (reading: PullRequestReading, signOuts: Int)?
     @State private var tried = false
+    /// Tracks reaction versions and in-flight toggles so stale refreshes and
+    /// out-of-order writes cannot overwrite newer reaction state.
+    @State private var reactions = PullRequestReactionTracker()
+    @State private var reactionError: String?
+    @State private var showingCheckouts = false
+    /// A workspace on the pull request, opened from the "Checked out on" sheet.
+    @State private var opened: WorkspaceKey?
 
     /// How often the screen reads again while it stays in front.
     static let refresh: Duration = .seconds(60)
@@ -40,7 +48,12 @@ struct PullRequestDetailScreen: View {
         List {
             Section { titleBlock }
             if let detail = reading?.detail {
-                PullRequestConversation(detail: detail)
+                PullRequestConversation(
+                    detail: detail,
+                    pendingReactions: reactions.pending,
+                    reactionError: reactionError,
+                    onToggleReaction: toggleReaction
+                )
                 filesSection(detail)
             } else if tried {
                 unavailable
@@ -59,14 +72,35 @@ struct PullRequestDetailScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
+            if let checkouts {
+                ToolbarItem(placement: .topBarTrailing) {
+                    PullRequestCheckoutsButton(computers: checkouts.places(in: computers).count) { showingCheckouts = true }
+                }
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            }
             if let page {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Open on GitHub", systemImage: "safari") { UIApplication.shared.open(page) }
+                    Link(destination: page) { Label("Open on GitHub", systemImage: "safari") }
                 }
             }
         }
+        .sheet(isPresented: $showingCheckouts) {
+            if let checkouts {
+                PullRequestCheckoutsSheet(
+                    checkouts: checkouts, computers: computers, title: reading?.detail.title ?? summary.title
+                ) { opened = $0 }
+                .presentationDetents([.large])
+            }
+        }
+        .navigationDestination(item: $opened) { WorkspaceScreen(key: $0).makesRoomForConnectionToast() }
         .refreshable { await load() }
-        .onAppear { GitHubDirect.shared.watchSignIn() }
+        .onAppear {
+            GitHubDirect.shared.watchSignIn()
+            #if DEBUG
+            // `-githubDemo detail-where` and `detail-checkout` open the sheet.
+            if PullRequestDemo.opensCheckouts { showingCheckouts = true }
+            #endif
+        }
         // Reads on appearing and every minute while in front; leaving the
         // screen or the app cancels the loop, so nothing reads in the
         // background. Signing out reads again at once, with whatever token
@@ -75,6 +109,8 @@ struct PullRequestDetailScreen: View {
             if let held, held.signOuts != GitHubDirect.shared.signOuts {
                 self.held = nil
                 tried = false
+                reactions.reset()
+                reactionError = nil
             }
             guard phase == .active else { return }
             while !Task.isCancelled {
@@ -87,6 +123,20 @@ struct PullRequestDetailScreen: View {
         .browsesLinks(schemes: ["https"])
     }
 
+    /// Where the pull request is checked out, and could be; nil when the
+    /// workspace it came from names no GitHub repository.
+    private var checkouts: PullRequestCheckouts? {
+        target.map { PullRequestCheckouts(target: $0, detail: reading?.detail, computers: computers) }
+    }
+
+    private var computers: [ComputerWorkspaces] {
+        #if DEBUG
+        if GitHubSample.enabled { return GitHubSample.computers }
+        if PullRequestDemo.mode?.hasPrefix("detail") == true { return PullRequestDemo.computers(model.fleet.computerWorkspaces) }
+        #endif
+        return model.fleet.computerWorkspaces
+    }
+
     private struct Refresh: Equatable {
         var active: Bool
         var signOuts: Int
@@ -94,13 +144,14 @@ struct PullRequestDetailScreen: View {
 
     private func load() async {
         let signOuts = GitHubDirect.shared.signOuts
+        let refreshToken = reactions.beginRefresh()
         guard let target else {
             tried = true
             return
         }
         #if DEBUG
         if let demo = await PullRequestDemo.reading(target) {
-            held = (demo, signOuts)
+            applyRefresh(demo, token: refreshToken, signOuts: signOuts)
             tried = true
             return
         }
@@ -111,11 +162,83 @@ struct PullRequestDetailScreen: View {
         // A failed refresh keeps what was read before, unless that was read
         // before a sign-out.
         if let read {
-            held = (read, signOuts)
+            applyRefresh(read, token: refreshToken, signOuts: signOuts)
         } else if let held, held.signOuts != signOuts {
             self.held = nil
+            reactions.reset()
         }
         tried = true
+    }
+
+    private func applyRefresh(
+        _ read: PullRequestReading,
+        token: PullRequestReactionTracker.RefreshToken,
+        signOuts: Int
+    ) {
+        var next = read
+        if let existing = held, existing.signOuts == signOuts {
+            if !existing.reading.sameViewer(as: read) {
+                reactions.reset()
+                reactionError = nil
+            } else if !reactions.acceptsRefresh(token) {
+                next.detail.reactions = existing.reading.detail.reactions
+            }
+        }
+        held = (next, signOuts)
+    }
+
+    private func toggleReaction(_ content: PullRequestDetail.ReactionContent) {
+        guard let target, let current = reading, current.detail.canReact,
+              let toggle = reactions.beginToggle(content)
+        else { return }
+        let add = !(current.detail.reactions.first { $0.content == content }?.viewerHasReacted ?? false)
+        let subjectId = current.detail.id
+        let signOuts = GitHubDirect.shared.signOuts
+        reactionError = nil
+        if var latest = held, latest.signOuts == signOuts {
+            latest.reading.detail = latest.reading.detail.togglingReaction(content)
+            held = latest
+        }
+        Task {
+            defer { reactions.finishToggle(toggle) }
+            #if DEBUG
+            if let demo = PullRequestDemo.toggledReactions(current.detail, content: content, target: target) {
+                guard reactions.isActive(toggle), signOuts == GitHubDirect.shared.signOuts else { return }
+                applyReaction(demo, for: content, viewer: current, signOuts: signOuts)
+                return
+            }
+            #endif
+            let result = await GitHubReads.reader.setReaction(
+                content, add: add, on: subjectId, host: target.host,
+                asLogin: current.viewerLogin, source: model.fleet.gitHubLenders
+            )
+            guard reactions.isActive(toggle), signOuts == GitHubDirect.shared.signOuts else { return }
+            switch result {
+            case let .success(groups):
+                applyReaction(groups, for: content, viewer: current, signOuts: signOuts)
+            case let .failure(error):
+                if var latest = held, latest.signOuts == signOuts, latest.reading.sameViewer(as: current) {
+                    latest.reading.detail = latest.reading.detail.togglingReaction(content)
+                    held = latest
+                    reactionError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// Merges GitHub's authoritative reaction group for `content` alone so
+    /// out-of-order concurrent writes for other emojis cannot overwrite each other.
+    private func applyReaction(
+        _ groups: [PullRequestDetail.ReactionGroup],
+        for content: PullRequestDetail.ReactionContent,
+        viewer: PullRequestReading,
+        signOuts: Int
+    ) {
+        guard var latest = held, latest.signOuts == signOuts, latest.reading.sameViewer(as: viewer) else { return }
+        latest.reading.detail.reactions = PullRequestReactionTracker.apply(
+            groups, for: content, into: latest.reading.detail.reactions
+        )
+        held = latest
     }
 
     private var titleBlock: some View {
@@ -163,7 +286,7 @@ struct PullRequestDetailScreen: View {
                     : "Sign in to GitHub on this phone, or share a computer's GitHub sign-in with it, to read the conversation here.")
             } actions: {
                 if let page {
-                    Button("Open on GitHub", systemImage: "safari") { UIApplication.shared.open(page) }
+                    Link(destination: page) { Label("Open on GitHub", systemImage: "safari") }
                         .buttonStyle(.glassProminent)
                 }
             }

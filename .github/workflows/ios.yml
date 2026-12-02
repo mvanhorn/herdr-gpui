@@ -19,6 +19,9 @@ on:
       - 'crates/sheprd-fleet-ffi/**'
       - 'crates/sheprd-remote-control/src/control/fleet.rs'
       - 'crates/sheprd-remote-control/src/control/fleet/**'
+      # The relay's Swift client the app links, and the vectors it checks.
+      - 'crates/sheprd-relay/swift/**'
+      - 'crates/sheprd-relay/vectors/**'
       - 'Cargo.lock'
       - '.github/workflows/ios.yml'
   pull_request:
@@ -36,6 +39,9 @@ on:
       - 'crates/sheprd-fleet-ffi/**'
       - 'crates/sheprd-remote-control/src/control/fleet.rs'
       - 'crates/sheprd-remote-control/src/control/fleet/**'
+      # The relay's Swift client the app links, and the vectors it checks.
+      - 'crates/sheprd-relay/swift/**'
+      - 'crates/sheprd-relay/vectors/**'
       - 'Cargo.lock'
       - '.github/workflows/ios.yml'
   workflow_dispatch:
@@ -53,16 +59,26 @@ jobs:
     # Drafts run nothing until marked ready for review.
     if: github.event.pull_request.draft != true
     name: Swift tests and simulator build
-    # GitHub's Xcode 27 image (macOS 27, arm64): macos-26 tops out at the
-    # iOS 26 SDK, which App Store Connect stops accepting in April 2027.
-    runs-on: xcode-27
-    timeout-minutes: 30
+    # Our own Macs (macOS 27, Xcode 27) when CI_MACOS_RUNNER names them, for
+    # members' code only, as in CI's checks job; otherwise GitHub's Xcode 27
+    # image. macos-26 tops out at the iOS 26 SDK, which App Store Connect
+    # stops accepting in April 2027, and the next step checks the SDK
+    # whichever runner takes the job.
+    runs-on: ${{ fromJSON((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association))) && vars.CI_MACOS_RUNNER || '"xcode-27"') }}
+    # The job takes 24 to 29 minutes, and the MoonLive audit alone 5 to 8,
+    # so 30 cancelled runs that were passing.
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Shares the runner's checkout with CI's build jobs: keep target/.
+          clean: ${{ runner.environment != 'self-hosted' }}
           persist-credentials: false
+      - name: Clean the self-hosted checkout but its build
+        if: runner.environment == 'self-hosted'
+        run: bash scripts/ci-clean-self-hosted.sh
       - name: Require the iOS 27 SDK
         # App Store Connect refuses builds made with an older SDK from April
         # 2027 (ITMS-90725). Fail here instead of uploading one it warns about.
@@ -79,6 +95,8 @@ jobs:
         run: |
           command -v rustup >/dev/null || { curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
           sh ios/tools/build-fleet-ffi.sh
+      - name: Relay client tests (vectors shared with the relay's Rust tests)
+        run: cd crates/sheprd-relay/swift && swift test
       - name: Swift package tests (fixtures shared with the daemon's Rust tests)
         run: cd ios/SheprdRemoteCore && swift test
       - name: Unsigned simulator build of the app and its extensions
@@ -86,6 +104,7 @@ jobs:
           cd ios
           xcodegen -q
           python3 tools/test_branding.py
+          python3 tools/test_next_build.py
           python3 tools/test_testflight_notes.py
           python3 tools/test_app_store_connect.py
           python3 tools/test_testflight_distribution.py
@@ -95,6 +114,8 @@ jobs:
           xcodebuild -project SheprdRemote.xcodeproj -scheme SheprdRemote \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO -quiet build
+      - name: The store app carries no live editing (MoonLive)
+        run: sh ios/tools/luau_store_audit.sh
 
   testflight:
     name: TestFlight upload
@@ -103,6 +124,8 @@ jobs:
       (github.repository == 'sheprd-labs/sheprd' || github.repository == 'penso/herdr-gpui') &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    # GitHub's Xcode 27 image, never our own Macs: this job imports signing
+    # keys, and our runners keep their disks between jobs.
     runs-on: xcode-27
     # The archive, notes processing, and build processing for group assignment.
     timeout-minutes: 90

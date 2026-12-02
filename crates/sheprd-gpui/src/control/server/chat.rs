@@ -162,6 +162,35 @@ pub(super) fn serve(call: Call<ChatOp>, cx: &mut App) -> Response {
                 },
             }
         }),
+        ChatOp::Voice { switch, pane } => in_window(&caller, cx, |view, window, cx| {
+            let pane = pane
+                .or_else(|| callers_pane(&caller))
+                .or_else(|| view.focused_core_chat_key(window, cx))
+                .or_else(|| {
+                    view.live
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.focused_pane_id.clone())
+                });
+            let Some(pane) = pane else {
+                return Response::error(ErrorCode::InvalidRequest, "Name a pane with --pane");
+            };
+            if !view.chats.shown(&pane) {
+                return not_found(format!(
+                    "Pane {pane} shows no chat voice mode can open over"
+                ));
+            }
+            let on = switch.apply(view.chat_voice_open(&pane));
+            if on && !view.open_chat_voice(&pane, window, cx) {
+                return not_found(format!("The chat in {pane} takes no prompts from here"));
+            }
+            if !on {
+                view.close_chat_voice(&pane, window, cx);
+            }
+            Response::Chat {
+                reply: Reply::Voice { pane_id: pane, on },
+            }
+        }),
     }
 }
 
@@ -189,7 +218,7 @@ fn start_new(
         }
     };
     let own = callers_pane(caller);
-    let beside = pane.or_else(|| caller.pane_id.clone());
+    let beside = pane.or_else(|| own.clone());
     let kept = brief.clone();
     let response = in_window(caller, cx, move |view, _, cx| {
         // A chat's agent asking for another chat gets one like its
@@ -213,8 +242,7 @@ fn start_new(
             .as_ref()
             .filter(|(own, _)| *own == agent)
             .map(|(_, settings)| settings);
-        // With no Herdr pane named, as from an agent in a herdr-core
-        // pane, a herdr-core tab in the active group splits instead.
+        // A command outside a pane may use the core tab in the active group.
         let core = beside
             .is_none()
             .then(|| view.core_chat_group_tab(None, cx))
@@ -229,9 +257,9 @@ fn start_new(
             match core {
                 Some(tab) => view.start_core_chat(agent, tab, carry, cx),
                 None if beside.is_none() && view.kept_in_front().is_some() => {
-                    view.start_kept_core_chat(agent, carry, None, cx)
+                    view.start_kept_core_chat(agent, carry, None, false, cx)
                 }
-                None => view.start_chat(agent, beside.as_deref(), carry),
+                None => view.start_chat_with_focus(agent, beside.as_deref(), carry, false),
             }
         };
         view.chats.brief = None;
@@ -445,7 +473,19 @@ mod info {
                 {
                     status = "blocked";
                 }
+                let backend = match &chat.target.surface {
+                    crate::chat::Surface::Herdr => sheprd_backend::TerminalBackend::Herdr,
+                    crate::chat::Surface::Core(id)
+                    | crate::chat::Surface::RemoteCore { terminal: id, .. } => {
+                        sheprd_backend::TerminalBackend::owner(id)
+                    }
+                };
                 ChatInfo {
+                    backend: Some(backend.name().into()),
+                    service: match transcript.service {
+                        Some(sheprd_chat_protocol::ChatService::T3Code) => Some("t3_code".into()),
+                        _ => None,
+                    },
                     pane_id: chat.target.pane_id.clone(),
                     agent: chat.session.agent().to_owned(),
                     input_mode: if chat.target.existing.is_some() {

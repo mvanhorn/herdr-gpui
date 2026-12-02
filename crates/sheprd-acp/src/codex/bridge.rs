@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{approval, background, background::Background, items, settings::Settings};
 use crate::{
-    harness::{Out, Translator, out},
+    harness::{Out, Translator, out, steer},
     project::{STOP_METHOD, Tag},
     rpc::Inbound,
 };
@@ -27,6 +27,11 @@ enum Pending {
     Thread(wire::RequestId),
     /// `turn/start`, answering nothing itself: the turn ends the prompt.
     Turn,
+    /// `turn/steer`, answering the session's steered prompt `prompt`.
+    Steer {
+        acp: wire::RequestId,
+        prompt: uuid::Uuid,
+    },
     Interrupt,
     /// `turn/interrupt` of a sub-agent's turn, which says when it fails.
     StopActivity,
@@ -149,6 +154,7 @@ impl Bridge {
                 self.open()
             }
             "session/prompt" => self.prompt(id, &params),
+            steer::METHOD => self.steer(id, params),
             "session/set_mode" => {
                 let mode = field("modeId").unwrap_or_default();
                 let result = if self.settings.set_mode(&mode) {
@@ -215,6 +221,37 @@ impl Bridge {
         turn.insert("threadId".to_owned(), json!(thread));
         turn.insert("input".to_owned(), Value::Array(input));
         vec![self.call("turn/start", Value::Object(turn), Pending::Turn)]
+    }
+
+    /// Adds a prompt to the running turn, which Codex reads at its next
+    /// step; one that comes after the turn ended is refused.
+    fn steer(&mut self, id: wire::RequestId, params: Value) -> Vec<Out> {
+        let Ok(request) = serde_json::from_value::<steer::Steer>(params) else {
+            return vec![out::reply(id, Err(wire::Error::invalid_params()))];
+        };
+        let (Some(thread), Some(turn), Some(_), false) = (
+            self.thread.clone(),
+            self.turn.clone(),
+            self.prompt.as_ref(),
+            self.interrupting,
+        ) else {
+            return vec![out::reply(id, Err(out::failure("No turn is running.")))];
+        };
+        let input: Vec<Value> = request.prompt.iter().filter_map(input).collect();
+        let params = json!({
+            "threadId": thread,
+            "expectedTurnId": turn,
+            "input": input,
+            "clientUserMessageId": request.id.to_string(),
+        });
+        vec![self.call(
+            "turn/steer",
+            params,
+            Pending::Steer {
+                acp: id,
+                prompt: request.id,
+            },
+        )]
     }
 
     fn cancel(&mut self) -> Vec<Out> {
@@ -307,6 +344,15 @@ impl Bridge {
                         .into_iter()
                         .collect()
                 }
+            },
+            // Codex took the prompt into the turn's input, read at its next
+            // step.
+            Pending::Steer { acp, prompt } => match result {
+                Ok(_) => vec![
+                    steer::steered(self.session(), prompt),
+                    out::reply(acp, Ok(json!({}))),
+                ],
+                Err(message) => vec![out::reply(acp, Err(out::failure(message)))],
             },
             Pending::Interrupt => Vec::new(),
             Pending::StopActivity => result
@@ -404,10 +450,16 @@ impl Bridge {
                 wire::NoticeSeverity::Info,
                 "Codex compacted the conversation.",
             )],
+            // Refused for want of a login, the turn's failure says how to
+            // sign in; Codex's own reports of the refusal would only repeat it.
+            "warning" if text("message").is_some_and(|message| message.contains(UNAUTHORIZED)) => {
+                Vec::new()
+            }
             "warning" => text("message")
                 .map(|message| out::notice(&session, wire::NoticeSeverity::Warning, message))
                 .into_iter()
                 .collect(),
+            "error" if unauthorized(params.get("error")) => Vec::new(),
             "error" if params.get("willRetry") != Some(&Value::Bool(true)) => params
                 .pointer("/error/message")
                 .and_then(Value::as_str)
@@ -574,13 +626,16 @@ impl Bridge {
         let status = turn
             .and_then(|turn| turn.get("status"))
             .and_then(Value::as_str);
+        let error = turn.and_then(|turn| turn.get("error"));
         let result = match status {
             Some("interrupted") => Ok(wire::StopReason::Cancelled),
-            Some("failed") => Err(turn
-                .and_then(|turn| turn.pointer("/error/message"))
-                .and_then(Value::as_str)
-                .unwrap_or("Codex's turn failed.")
-                .to_owned()),
+            Some("failed") if unauthorized(error) => Err(out::sign_in(UNAUTHORIZED)),
+            Some("failed") => Err(out::failure(
+                error
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex's turn failed."),
+            )),
             _ => Ok(wire::StopReason::EndTurn),
         };
         let result = match result {
@@ -590,10 +645,25 @@ impl Bridge {
                 }
                 response
             }),
-            Err(message) => Err(out::failure(message)),
+            Err(error) => Err(error),
         };
         outs.push(out::reply(id, result));
         outs
+    }
+}
+
+/// What the model's server answers a request without a valid login.
+const UNAUTHORIZED: &str = "401 Unauthorized";
+
+/// Whether Codex's `error` is the model's server refusing its credentials:
+/// none signed in, or a login that expired or was revoked.
+fn unauthorized(error: Option<&Value>) -> bool {
+    match error.and_then(|error| error.get("codexErrorInfo")) {
+        Some(Value::String(kind)) => kind == "unauthorized",
+        Some(Value::Object(kinds)) => kinds
+            .values()
+            .any(|kind| kind.get("httpStatusCode").and_then(Value::as_u64) == Some(401)),
+        _ => false,
     }
 }
 

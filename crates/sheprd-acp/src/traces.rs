@@ -28,7 +28,9 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     /// One bounded, bidirectional replication exchange over stdin/stdout.
-    Exchange,
+    Exchange {
+        stream: bool,
+    },
     Peers {
         json: bool,
     },
@@ -41,6 +43,13 @@ pub(crate) enum Command {
     List {
         agent: Option<AgentKind>,
         limit: usize,
+        json: bool,
+    },
+    Overlap {
+        days: u32,
+        agent: Option<AgentKind>,
+        host: Option<String>,
+        at: Option<i64>,
         json: bool,
     },
     Activity {
@@ -62,10 +71,18 @@ pub(crate) fn run(command: Command) -> Result<()> {
         Ok((host, roots, Redactor::new(Some(&home))))
     };
     match command {
-        Command::Exchange => {
+        Command::Exchange { stream } => {
             let (host, roots, redactor) = local()?;
             sheprd_traces::index(&mut store, &host, &roots, &redactor, now)?;
-            sheprd_traces::sync::serve(&mut store, io::stdin().lock(), io::stdout().lock())?;
+            if stream {
+                sheprd_traces::sync::serve_stream(
+                    &mut store,
+                    io::BufReader::new(io::stdin().lock()),
+                    io::stdout().lock(),
+                )?;
+            } else {
+                sheprd_traces::sync::serve(&mut store, io::stdin().lock(), io::stdout().lock())?;
+            }
         }
         Command::Peers { json } => {
             let peers = store.sync_peers()?;
@@ -134,6 +151,36 @@ pub(crate) fn run(command: Command) -> Result<()> {
             }
             for session in sessions {
                 println!("{}", summary(&session));
+            }
+        }
+        Command::Overlap {
+            days,
+            agent,
+            host,
+            at,
+            json,
+        } => {
+            let host = host.as_deref().map(|id| [id]);
+            let hosts = host.as_ref().map(|ids| ids.as_slice());
+            if let Some(at) = at {
+                let sessions = store.active_sessions(at, hosts, agent)?;
+                if json {
+                    println!("{}", serde_json::to_string(&sessions)?);
+                } else {
+                    for session in sessions {
+                        println!("{}", summary(&session));
+                    }
+                }
+            } else {
+                let overlap = store.overlap(now, days, hosts, agent)?;
+                if json {
+                    println!("{}", serde_json::to_string(&overlap)?);
+                } else {
+                    println!("{} active in the last 15 minutes", overlap.recent.count);
+                    for peak in overlap.daily {
+                        println!("{}  {} peak", time(peak.at), peak.count);
+                    }
+                }
             }
         }
         Command::Activity { days, json } => {

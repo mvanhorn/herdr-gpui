@@ -7,80 +7,6 @@ import WidgetKit
 
 private let log = Logger(subsystem: "so.pen.herdr.remote", category: "fleet")
 
-/// A chat row with where it lives, for lists across computers.
-struct ChatItem: Identifiable, Hashable {
-    let computer: Computer
-    let workspace: Home.Workspace
-    let chat: Home.ChatRow
-    /// This phone answered its question; the answer is on its way.
-    var answered = false
-    /// When the agent last answered: the computer's time, else when this
-    /// phone saw it.
-    var lastAnswer: Date?
-    /// The composer holds something not sent yet.
-    var drafted = false
-
-    var id: String { "\(computer.device)/\(chat.pane)" }
-    var key: PaneKey { PaneKey(device: computer.device, pane: chat.pane) }
-
-    /// The question waiting, with its options.
-    var question: Permission? { answered ? nil : chat.summary?.question }
-    var needsYou: Bool { question != nil || (!answered && chat.status == .blocked) }
-    var working: Bool { !needsYou && (chat.status == .working || chat.summary?.status == .working) }
-    /// It replied since anyone last read it, on any device.
-    var unread: Bool { chat.unread == true }
-}
-
-enum FleetError: Error, LocalizedError {
-    case offline(String)
-    /// A call to one of the demo's computers (`DemoFleet`).
-    case demo
-
-    var errorDescription: String? {
-        switch self {
-        case let .offline(name): "\(name) is not connected."
-        case .demo: "This is a demo, so nothing is sent. Pair a computer to use it for real."
-        }
-    }
-}
-
-/// A terminal tab with where it lives.
-struct TerminalItem: Identifiable, Hashable {
-    let computer: Computer
-    let workspace: Home.Workspace
-    let terminal: Home.TerminalRow
-
-    var id: String { "\(computer.device)/\(terminal.tab)" }
-
-    /// The agent Herdr detects in it, such as `claude` run in a shell.
-    var agent: Home.TerminalRow.DetectedAgent? { terminal.agent }
-    var title: String { agent?.title ?? terminal.label }
-    /// What closing its row closes: the whole tab.
-    var closeTarget: CloseTarget? {
-        terminal.firstPane.map { .tab(PaneKey(device: computer.device, pane: $0.pane), title: terminal.label) }
-    }
-    var needsYou: Bool { agent?.status == .blocked }
-    /// When the computer saw its agent last change state.
-    var changed: Date? { agent?.changedMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
-    var working: Bool { agent?.status == .working }
-    /// It finished since anyone last looked at it, on any device.
-    var unread: Bool { agent?.unread == true }
-
-    /// Where a list opens it: an agent's conversation, when its computer
-    /// shows it as a chat, else the agent's pane, else the focused one.
-    var route: Route? {
-        if let agent, agent.opensAsChat, let pane = terminal.agentPane {
-            return .chat(PaneKey(device: computer.device, pane: pane.pane), title: title)
-        }
-        return terminalRoute
-    }
-
-    /// The terminal itself, at the agent's pane or the focused one.
-    var terminalRoute: Route? {
-        terminal.agentPane.map { .term(PaneKey(device: computer.device, pane: $0.pane), title: terminal.label) }
-    }
-}
-
 /// Every paired computer's link and what it last showed. Launch draws the
 /// cached homes at once, marked stale until each link brings a fresh one.
 @MainActor
@@ -95,6 +21,8 @@ final class Fleet {
         var stale = true
         /// When the computer last sent `home`.
         var updated: Date?
+        /// When `updated` was last persisted to `last-seen.json`.
+        var lastSeenSaved: Date?
         /// When this phone saw its chats answer, for a computer that does
         /// not date them itself.
         var answers = AnswerTimes()
@@ -115,6 +43,8 @@ final class Fleet {
     private var links: [String: ComputerLink] = [:]
     private var readers: [String: Task<Void, Never>] = [:]
     private var chats: [PaneKey: ChatStore] = [:]
+    /// Questions from tapped notifications for chats not yet opened.
+    @ObservationIgnored private var seededQuestions: [PaneKey: Permission] = [:]
     private var terms: [PaneKey: TermStore] = [:]
     /// How many views show each chat or terminal: iPad windows can show
     /// the same one, and only the last to close stops watching it.
@@ -133,10 +63,10 @@ final class Fleet {
     /// addresses, so a direct path wins when there is one.
     @ObservationIgnored private var relayOrigins: [String: String] = [:]
     /// The relays typed in Settings, dialed for every computer after the
-    /// ones it named. Relays another computer named are not: that would
-    /// show this computer's route to a relay the user never chose for it. A change restarts the running proxies, which open
-    /// their sessions with the list they started with.
-    @ObservationIgnored var savedRelays: [RelayEndpoint] = [] {
+    /// ones it named, and those removed there, dialed for none. Relays another computer named are not
+    /// dialed: that would show this computer's route to a relay the user never chose for it. A change
+    /// restarts the running proxies, which open their sessions with the list they started with.
+    @ObservationIgnored var savedRelays = RelayDialing() {
         didSet {
             guard savedRelays != oldValue else { return }
             for device in Array(proxies.keys) {
@@ -201,6 +131,7 @@ final class Fleet {
             cache.clear(machine.id)
             unreported[machine.id] = nil
             drafts.forget { $0.device == machine.id }
+            seededQuestions = seededQuestions.filter { $0.key.device != machine.id }
         }
         machines = computers.map { computer in
             if var known = machines.first(where: { $0.id == computer.device }) {
@@ -221,11 +152,13 @@ final class Fleet {
                 known.computer = computer
                 return known
             }
+            let lastSeen = cache.lastSeen(computer.device)
             return Machine(
                 computer: computer,
                 lastKnownStatus: cache.lastLinkStatus(computer.device),
                 home: cache.home(computer.device),
-                updated: cache.homeDate(computer.device),
+                updated: lastSeen,
+                lastSeenSaved: lastSeen,
                 answers: cache.answers(computer.device)
             )
         }
@@ -265,6 +198,10 @@ final class Fleet {
         for store in chats.values { save(store) }
         for id in Array(links.keys) { stopLink(id) }
         for index in machines.indices {
+            if let updated = machines[index].updated, machines[index].lastSeenSaved != updated {
+                machines[index].lastSeenSaved = updated
+                cache.save(lastSeen: updated, for: machines[index].id)
+            }
             machines[index].stale = true
             machines[index].watching = false
         }
@@ -453,6 +390,23 @@ final class Fleet {
         }
     }
 
+    /// Keeps the question a tapped notification carried so the chat shows it
+    /// immediately before the computer sends a fresh transcript, without
+    /// restoring a question already answered on a live chat.
+    func seedQuestion(_ permission: Permission, for key: PaneKey) {
+        if let store = chats[key] {
+            let live: Bool = if !store.stale, case .online = status(of: key.device) { true } else { false }
+            switch store.seedQuestion(permission, live: live) {
+            case .ignoredResolved, .reopenedLive:
+                break
+            case .refreshLive, .seeded:
+                watch(store, background: background.contains(key))
+            }
+        } else {
+            seededQuestions[key] = permission
+        }
+    }
+
     /// Follows a chat, on screen or in the `background`; one already
     /// followed the other way is followed again, as the computer tells
     /// the two apart.
@@ -462,6 +416,9 @@ final class Fleet {
             return open
         }
         let store = ChatStore(key: key, cached: cache.chat(key.device, pane: key.pane))
+        if let seeded = seededQuestions.removeValue(forKey: key) {
+            _ = store.seedQuestion(seeded, live: false)
+        }
         chats[key] = store
         watch(store, background: background)
         return store
@@ -574,6 +531,7 @@ final class Fleet {
         let tracked: PendingCommand.ID? = if case .prompt = command { nil } else { pending.start(command, to: key) }
         let failure: String?
         do {
+            await waitWhileConnecting(key.device)
             failure = try await call(key.device) { client, token in
                 try await client.command(command, pane: key.pane, bearer: token)
             }
@@ -749,10 +707,12 @@ final class Fleet {
 
     private func startLink(_ computer: Computer) {
         guard links[computer.device] == nil, !DemoFleet.owns(computer.device) else { return }
+        var io = LiveSocket.io(for: computer, sessions: sessions)
+        io.bannedRelay = { [weak self] in await self?.bannedRelay(for: computer.device) }
         let link = ComputerLink(
             fingerprint: computer.fingerprint.hex,
             origins: origins(computer),
-            io: LiveSocket.io(for: computer, sessions: sessions)
+            io: io
         )
         links[computer.device] = link
         startRelay(computer)
@@ -798,7 +758,7 @@ final class Fleet {
     private func startRelay(_ computer: Computer) {
         let saved = savedRelays
         guard let relay = computer.relay, proxies[computer.device] == nil,
-              let proxy = try? RelayProxy(open: { try await relay.open(saved: saved) })
+              let proxy = try? RelayProxy(open: { try await relay.open(saved) })
         else { return }
         let device = computer.device
         proxies[device] = proxy
@@ -876,6 +836,7 @@ final class Fleet {
         clients[device] = nil
         readers.removeValue(forKey: device)?.cancel()
         if let link = links.removeValue(forKey: device) { Task { await link.stop() } }
+        for store in chats.values where store.key.device == device { store.markStale() }
     }
 
     private func handle(_ update: LinkUpdate, from device: String) {
@@ -889,7 +850,12 @@ final class Fleet {
                 cache.save(linkStatus: status, for: device)
             }
             if case .online = status {} else {
+                if let updated = machines[index].updated, machines[index].lastSeenSaved != updated {
+                    machines[index].lastSeenSaved = updated
+                    cache.save(lastSeen: updated, for: device)
+                }
                 machines[index].watching = false
+                for store in chats.values where store.key.device == device { store.markStale() }
                 onOffline?(device)
             }
             if case .revoked = status { stopLink(device) }
@@ -922,22 +888,30 @@ final class Fleet {
             // shows it, so the cache, widgets, and Spotlight wait for a
             // change to the workspaces.
             if machines[index].watching, machines[index].home?.sameApartFromLoad(home) == true {
+                let now = Date.now
                 machines[index].home = home
-                machines[index].updated = .now
+                machines[index].updated = now
+                if FleetHealth.shouldPersistLastSeen(lastSaved: machines[index].lastSeenSaved, now: now) {
+                    machines[index].lastSeenSaved = now
+                    cache.save(lastSeen: now, for: device)
+                }
                 return
             }
             // Only a change seen between two live homes is dated now.
+            let now = Date.now
             if machines[index].watching, let previous = machines[index].home {
                 let before = machines[index].answers
-                machines[index].answers.update(from: previous, to: home, now: .now)
+                machines[index].answers.update(from: previous, to: home, now: now)
                 if machines[index].answers != before { cache.save(answers: machines[index].answers, device: device) }
             }
             machines[index].home = home
             machines[index].stale = false
             machines[index].watching = true
-            machines[index].updated = .now
+            machines[index].updated = now
+            machines[index].lastSeenSaved = now
             discoverDrafts(on: machines[index])
             cache.save(home: home, device: device)
+            cache.save(lastSeen: now, for: device)
             for key in Set(pending.items.filter { $0.key.device == device }.map(\.key)) {
                 pending.settle(key) { shown($0) }
             }
@@ -956,8 +930,9 @@ final class Fleet {
                     // Stopped for a view on screen: left alone a while.
                     warmth.stopped(key, at: .now)
                     drop(key)
-                } else if let store = chats[key], store.transcript == nil {
-                    store.problem = message
+                } else if let store = chats[key] {
+                    store.clearPushedQuestion()
+                    if store.transcript == nil { store.problem = message }
                 }
             }
         case let .event(.drive(id, command)):

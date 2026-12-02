@@ -13,9 +13,38 @@ use std::{collections::HashSet, sync::Arc};
 
 impl OrchestratorView {
     /// The repositories the header, pills, and banners name: every one
-    /// asked for but folders outside Git.
+    /// asked for but folders outside Git, and each repository once.
     pub(super) fn projects_named(&self) -> impl Iterator<Item = &Repo> {
-        self.repos.iter().filter(|repo| !repo.outside_git())
+        self.repos
+            .iter()
+            .filter(|repo| !repo.outside_git() && std::ptr::eq(self.project_of(repo), *repo))
+    }
+
+    /// The checkout standing for `repo`'s project: the first on its host
+    /// whose worker found the same repository. A herdr-core workspace whose
+    /// Git common directory was not read in time is keyed by its folder, so
+    /// several folders of one repository can each be a checkout here.
+    pub(super) fn project_of<'a>(&'a self, repo: &'a Repo) -> &'a Repo {
+        let Some(info) = repo
+            .snapshot
+            .repo
+            .as_ref()
+            .filter(|_| repo.remote.is_none())
+        else {
+            return repo;
+        };
+        self.repos
+            .iter()
+            .find(|other| {
+                other.remote.is_none()
+                    && other.request.target == repo.request.target
+                    && other
+                        .snapshot
+                        .repo
+                        .as_ref()
+                        .is_some_and(|found| found.repository == info.repository)
+            })
+            .unwrap_or(repo)
     }
 
     /// The projects the shown list could hold: for Tasks, those with Beads.
@@ -203,8 +232,15 @@ impl OrchestratorView {
                 .iter()
                 .any(|repo| repo.key == *key && repo.outside_git())
         });
+        // A checkout picked before its worker found its repository may now
+        // stand behind another checkout of it (`project_of`).
+        let picks = std::mem::take(&mut self.projects);
+        self.projects = picks
+            .into_iter()
+            .map(|key| self.pick_of(&key).unwrap_or(key))
+            .collect();
         let open = self.detail.as_ref().map(|detail| &detail.key);
-        if self.revealed.as_ref() != open || self.tab != Tab::PullRequests {
+        if self.revealed.as_ref() != open {
             self.revealed = None;
         }
         let revealed = self.revealed.as_deref();
@@ -295,6 +331,30 @@ impl OrchestratorView {
                     }
                 }
             }
+            if let Some(key) = revealed {
+                let ensure = |list: &mut Vec<ItemRow>, matches: fn(&Item) -> bool| {
+                    if let Some(at) = items
+                        .iter()
+                        .position(|item| matches(item) && item.key.canonical() == key)
+                        && !list.iter().any(|row| row.item == at)
+                    {
+                        list.push(ItemRow {
+                            repo: 0,
+                            item: at,
+                            depth: 0,
+                            children: None,
+                            run: runs.latest().get(key).copied(),
+                        });
+                    }
+                };
+                match self.tab {
+                    Tab::PullRequests => {}
+                    Tab::Issues => ensure(&mut issues, |item| item.pull_request.is_none()),
+                    Tab::Tasks => ensure(&mut tasks, |item| {
+                        item.pull_request.is_none() && item.key.source.provider == Provider::Beads
+                    }),
+                }
+            }
             for row in issues.iter_mut().chain(&mut pulls).chain(&mut tasks) {
                 row.repo = index;
             }
@@ -337,9 +397,9 @@ impl OrchestratorView {
                 kept
             })
             .collect();
-        // The revealed pull request, when the pills hide it from every
-        // checkout, comes from the first listing it. One a picked checkout
-        // lists stays that checkout's row, which its open page reads.
+        // The revealed item, when the pills hide it from every checkout, comes
+        // from the first listing it. One a picked checkout lists stays that
+        // checkout's row, which its open page reads.
         let is_revealed =
             |row: &ItemRow| revealed == Some(self.row_item(row).key.canonical().as_str());
         if revealed.is_some()
@@ -347,7 +407,11 @@ impl OrchestratorView {
             && let Some(row) = self
                 .repos
                 .iter()
-                .flat_map(|repo| &repo.pull_request_rows)
+                .flat_map(|repo| match self.tab {
+                    Tab::Issues => &repo.issue_rows,
+                    Tab::PullRequests => &repo.pull_request_rows,
+                    Tab::Tasks => &repo.task_rows,
+                })
                 .find(|row| is_revealed(row))
             && let Some(list) = lists.get_mut(row.repo)
         {
@@ -385,13 +449,13 @@ impl OrchestratorView {
         self.number_chars = number_chars;
         self.lines = lines;
         self.revision += 1;
-        // A pill picked since may show the revealed pull request from
-        // another checkout: its open page follows its row, and loads the
-        // pull request there.
+        // A pill picked since may show the revealed item from another
+        // checkout: its open page follows its row, and reloads a pull request
+        // there.
         if let Some(key) = self.revealed.clone() {
             let before = self.active;
             self.activate(&key);
-            if self.active != before {
+            if self.active != before && self.tab == Tab::PullRequests {
                 self.reload_pull_request();
                 self.follow_pull_request();
             }

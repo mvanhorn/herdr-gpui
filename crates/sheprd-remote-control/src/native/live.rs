@@ -355,6 +355,7 @@ async fn follow_home(state: Shared, device: DeviceId, out: Outbound) {
     let mut all = state.hub.subscribe_all();
     let mut layout = state.hub.watch_layout();
     let mut pull_requests = state.pull_requests.subscribe();
+    let mut browser_tabs = state.browser_tabs.subscribe();
     let mut load = state.load.clone();
     let mut tags = state.tags.subscribe();
     let mut shortcuts = state.shortcuts.subscribe();
@@ -385,6 +386,7 @@ async fn follow_home(state: Shared, device: DeviceId, out: Outbound) {
                 },
                 changed = layout.changed() => if changed.is_err() { return } else { break },
                 changed = pull_requests.changed() => if changed.is_err() { return } else { break },
+                changed = browser_tabs.changed() => if changed.is_err() { return } else { break },
                 changed = tags.changed() => if changed.is_err() { return } else { break },
                 changed = shortcuts.changed() => if changed.is_err() { return } else { break },
                 changed = labels.changed() => if changed.is_err() { return } else { break },
@@ -667,7 +669,7 @@ async fn follow_term(
                 last = None;
             }
             Some(lines) = scrolls.recv() => {
-                if sizing.scroll(&pane, lines) {
+                if sizing.scroll(&state, &pane, lines).await {
                     // Read at once and again shortly, as after typing.
                     state.typed.typed(&pane);
                 } else if !told {

@@ -9,9 +9,11 @@ use super::service::{self, Outcome};
 use crate::{config::RemoteConfig, i18n::Localize};
 use gpui::{App, BackgroundExecutor, Global, Task};
 use sheprd_remote_control::app::firewall::{self, Approval};
+use sheprd_remote_control::control::browser_tabs::BrowserTabs;
 use sheprd_remote_control::control::pull_requests::PullRequests;
 use sheprd_remote_control::control::{self, Device, DeviceId, Request, Response, Status};
 
+mod browser_tabs;
 mod changes;
 mod github;
 mod links;
@@ -96,6 +98,8 @@ pub(crate) struct Supervisor {
     /// How long the firewall's approval of the running daemon lasts, as
     /// last checked after a service change.
     approval: Approval,
+    browser_tabs: Option<Arc<BrowserTabs>>,
+    browser_tabs_sent: Option<Arc<BrowserTabs>>,
     /// Answering phones' questions about workspaces.
     changes: changes::Changes,
     check_approval: CheckApproval,
@@ -134,10 +138,13 @@ pub(crate) struct Supervisor {
     reconciling: bool,
     restart: Restart,
     send: Send,
+    /// Local chat panes known to have an active read-only share.
+    shared_panes: std::collections::BTreeSet<String>,
     /// The settings the service was last brought in line with.
     synced: Option<RemoteConfig>,
     /// Where the app's updater stands, and a phone's update running.
     updates: Updates,
+    voice_polling: bool,
     watchers: Rc<Cell<usize>>,
     // keep-sorted end
 }
@@ -148,6 +155,8 @@ impl Default for Supervisor {
             // keep-sorted start
             address: super::state_dir().ok().map(|dir| control::address(&dir)),
             approval: Approval::Lasting,
+            browser_tabs: None,
+            browser_tabs_sent: None,
             changes: changes::Changes::default(),
             check_approval: check_approval_host,
             config: RemoteConfig::default(),
@@ -173,8 +182,10 @@ impl Default for Supervisor {
             reconciling: false,
             restart: restart_host,
             send: control::request,
+            shared_panes: std::collections::BTreeSet::new(),
             synced: None,
             updates: Updates::default(),
+            voice_polling: false,
             watchers: Rc::default(),
             // keep-sorted end
         }
@@ -358,6 +369,7 @@ impl Supervisor {
         }
         Self::poll_changes(cx);
         Self::poll_github_leases(cx);
+        Self::poll_voice(cx);
         let supervisor = cx.global_mut::<Self>();
         let watched = supervisor.watchers.get() > 0;
         let interval = if watched { WATCHED } else { UNWATCHED };
@@ -385,6 +397,10 @@ impl Supervisor {
                     .pull_requests_sent_at
                     .is_none_or(|sent| sent.elapsed() >= Duration::from_secs(30))
         });
+        let browser_tabs = supervisor
+            .browser_tabs
+            .clone()
+            .filter(|snapshot| supervisor.browser_tabs_sent.as_ref() != Some(snapshot));
         let outgoing = supervisor.links.outgoing();
         let update = supervisor.updates.outgoing();
         let task = executor.spawn(async move {
@@ -417,6 +433,18 @@ impl Supervisor {
                         Ok(Response::Done)
                     )
             });
+            let sent_tabs = browser_tabs.filter(|snapshot| {
+                status.is_ok()
+                    && matches!(
+                        send(
+                            &address,
+                            &Request::BrowserTabs {
+                                snapshot: snapshot.as_ref().clone(),
+                            },
+                        ),
+                        Ok(Response::Done)
+                    )
+            });
             let hosts = status
                 .is_ok()
                 .then(|| links::exchange(&address, send, outgoing));
@@ -432,10 +460,12 @@ impl Supervisor {
                     Ok(Response::AppUpdate { requested: true })
                 )
             });
-            (status, devices, push, sent, sent_prs, hosts, update_asked)
+            let sent = (sent, sent_prs, sent_tabs);
+            (status, devices, push, sent, hosts, update_asked)
         });
         cx.spawn(async move |cx| {
-            let (status, devices, push, sent, sent_prs, hosts, update_asked) = task.await;
+            let (status, devices, push, (sent, sent_prs, sent_tabs), hosts, update_asked) =
+                task.await;
             cx.update(|cx| {
                 let supervisor = cx.global_mut::<Self>();
                 let push_changed = match push {
@@ -452,9 +482,13 @@ impl Supervisor {
                     supervisor.indicators_sent = None;
                     supervisor.pull_requests_sent = None;
                     supervisor.pull_requests_sent_at = None;
+                    supervisor.browser_tabs_sent = None;
                     supervisor.links.lost();
                 } else if sent.is_some() {
                     supervisor.indicators_sent = sent;
+                }
+                if let Some(sent) = sent_tabs {
+                    supervisor.browser_tabs_sent = Some(sent);
                 }
                 if let Some(sent) = sent_prs {
                     supervisor.pull_requests_sent = Some(sent);
@@ -529,6 +563,22 @@ impl Supervisor {
     pub(crate) fn health(cx: &App) -> Health {
         cx.try_global::<Self>()
             .map_or(Health::Off, |supervisor| supervisor.health.clone())
+    }
+
+    pub(crate) fn is_pane_shared(pane: &str, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .is_some_and(|supervisor| supervisor.shared_panes.contains(pane))
+    }
+
+    pub(crate) fn set_pane_shared(cx: &mut App, pane: &str, active: bool) {
+        if cx.has_global::<Self>() {
+            let supervisor = cx.global_mut::<Self>();
+            if active {
+                supervisor.shared_panes.insert(pane.to_owned());
+            } else {
+                supervisor.shared_panes.remove(pane);
+            }
+        }
     }
 
     pub(crate) fn devices(cx: &App) -> Option<&[Device]> {

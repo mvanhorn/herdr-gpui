@@ -18,6 +18,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl SheprdWindow {
+    /// Runs [`Self::tick`] about once per frame, for as long as the view lives.
+    pub(super) fn tick_every_frame(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let timer = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                timer.timer(Duration::from_millis(16)).await;
+                // An update also fails while the window or app is busy, as in
+                // a nested run loop: skip that tick, and stop only once the
+                // view is gone.
+                if this
+                    .update_in(cx, |this, window, cx| this.tick(window, cx))
+                    .is_err()
+                    && this.upgrade().is_none()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
     pub(crate) fn new(
         target: ConnectTarget,
         window: &mut Window,
@@ -60,18 +80,7 @@ impl SheprdWindow {
         let sidebar_view = cx.new(|_| sidebar::SidebarView::new(weak, indicators));
         let hosts = vec![cx.entity_id(), sidebar_view.entity_id()];
         let mark_layer = cx.new(|cx| crate::mark_layer::MarkLayer::new(window, hosts, cx));
-        let timer = cx.background_executor().clone();
-        let poll = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                timer.timer(Duration::from_millis(16)).await;
-                if this
-                    .update_in(cx, |this, window, cx| this.tick(window, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        let poll = Self::tick_every_frame(window, cx);
         let appearance = cx
             .try_global::<crate::app::InitialAppearance>()
             .cloned()
@@ -92,6 +101,7 @@ impl SheprdWindow {
         // Starts the thread that reads and saves the marks file.
         let teleport_marks = crate::teleport::Marks::start();
         let sidebar_search = sidebar::SidebarSearch::new(cx);
+        let local_ports_search = crate::local_ports::LocalPortsSearch::new(cx);
         let security_search = crate::security::SecuritySearch::new(cx);
         let surface_signal = cx.new(|_| SurfaceSignal);
         let sidebar_invalidation = Self::invalidate_sidebar(cx);
@@ -199,7 +209,7 @@ impl SheprdWindow {
             core_terminals,
             daemon_text: Default::default(),
             deliveries: Default::default(),
-            details_visible: false,
+            details_position: Default::default(),
             device_drag: None,
             device_filter: Default::default(),
             device_order: Vec::new(),
@@ -233,6 +243,7 @@ impl SheprdWindow {
             gui_config_diagnostic,
             held_keys: Default::default(),
             hosted: false,
+            hosted_full_header: None,
             hover: None,
             hover_menu: None,
             hovered_terminal_link: false,
@@ -256,9 +267,11 @@ impl SheprdWindow {
             live: LiveState::default(),
             local_error: error,
             local_ports: Default::default(),
+            local_ports_search,
             mark_layer,
             marked: String::new(),
             marked_selection: None,
+            memory: Default::default(),
             menu,
             menu_bar_visible,
             merged_cleanup: Default::default(),
@@ -359,6 +372,7 @@ impl SheprdWindow {
             wake: endpoint::WakeClock::now(),
             wheel: WheelAccumulator::default(),
             workspace_drag: None,
+            worktree_origins: Default::default(),
             worktree_script: None,
             wsl_paste: None,
             zen: Default::default(),
@@ -367,15 +381,23 @@ impl SheprdWindow {
         // Quitting need not drop this window, so its SSH children (port
         // forwards and listening-port tunnels) are killed here rather than
         // left forwarding after the app is gone.
-        cx.on_app_quit(|this, _| {
+        cx.on_app_quit(|this, cx| {
             this.port_forwards.stop_all();
             this.tunnels.close_all();
             this.flush_undo_close();
-            async {}
+            let memory_flush = this.flush_memory_on_quit(cx);
+            async move {
+                memory_flush.await;
+            }
         })
         .detach();
-        // Closing the window, the tabs it hid for undo still close.
-        cx.on_release(|this, _| this.flush_undo_close()).detach();
+        // Closing the window, the tabs it hid for undo still close, and any
+        // staged memory deletions commit before app exit.
+        cx.on_release(|this, cx| {
+            this.flush_undo_close();
+            this.flush_memory_on_release(cx);
+        })
+        .detach();
         #[cfg(feature = "integration-test")]
         if sidebar_test {
             this._poll = Task::ready(());

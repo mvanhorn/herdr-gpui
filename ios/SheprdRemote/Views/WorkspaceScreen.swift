@@ -28,6 +28,8 @@ struct WorkspaceScreen: View {
     @State private var pendingName: String?
     /// What a row's swipe asked to close, waiting for confirmation.
     @State private var closing: CloseTarget?
+    /// The repository's worktrees are open, for the simulator loop.
+    @State private var showsWorktrees = false
     /// The agent asked for a name, shown with a spinner until it answers.
     @State private var askedAgent: String?
     /// The pictures in the workspace's chats, its tabs combined.
@@ -62,7 +64,9 @@ struct WorkspaceScreen: View {
             .max { ($0.lastAnswer ?? .distantPast) < ($1.lastAnswer ?? .distantPast) }
         return endingDialogs(List {
             Section {
-                Summary(workspace: workspace)
+                StackLink(.worktrees(key)) {
+                    WorkspaceRowLabel { Summary(workspace: workspace) }
+                }
                 NavigationLink {
                     ComputerScreen(device: key.device).makesRoomForConnectionToast()
                 } label: {
@@ -116,8 +120,22 @@ struct WorkspaceScreen: View {
                         .closeSwipe(item.closeTarget, closing: $closing)
                     }
                 }
+                ForEach(workspace.browserTabs) { browser in
+                    if browser.served {
+                        RouteLink(.browser(BrowserKey(device: key.device, tab: browser.tab), title: browser.title)) {
+                            WorkspaceRowLabel(showsDisclosure: opener == nil) { BrowserRowLabel(browser: browser) }
+                        }
+                    } else if let url = browser.publicURL {
+                        // Opened as any link here is, where Settings says.
+                        Link(destination: url) {
+                            WorkspaceRowLabel { BrowserRowLabel(browser: browser) }
+                        }.tint(.primary)
+                    } else {
+                        BrowserRowLabel(browser: browser)
+                    }
+                }
             } header: {
-                let count = chats.count + terminals.count
+                let count = chats.count + terminals.count + workspace.browserTabs.count
                 Text(count == 1 ? "1 tab" : "\(count) tabs")
                     .contentTransition(.numericText(value: Double(count)))
             }
@@ -128,7 +146,10 @@ struct WorkspaceScreen: View {
         }
         // Tabs the computer opens or closes slide in and out, and the
         // count rolls, rather than the rows jumping into place.
-        .animation(reduceMotion ? nil : .snappy, value: chats.map(\.id) + terminals.map(\.id))
+        .animation(reduceMotion ? nil : .snappy, value: chats.map(\.id) + terminals.map(\.id) + workspace.browserTabs.map { "browser \($0.tab)" })
+        // The iPad shows this screen in a sheet, which the app's own link
+        // browsing cannot open over.
+        .browsesLinks(othersToSystem: true)
         .navigationTitle(workspace.label)
         .navigationBarTitleDisplayMode(.inline)
         // The iPad's sidebar keeps its tabs below a workspace.
@@ -179,6 +200,8 @@ struct WorkspaceScreen: View {
             if UserDefaults.standard.bool(forKey: "otherAgents") { showsOthers = true }
             // `-openChanges YES` opens the workspace's changes.
             if UserDefaults.standard.bool(forKey: "openChanges"), opened == nil { opened = .changes(key) }
+            // `-openWorktrees YES` opens the repository's worktrees.
+            if UserDefaults.standard.bool(forKey: "openWorktrees") { showsWorktrees = true }
             // `-summarizeFirst YES` asks for the summary of the first chat
             // with a reply, as its row's swipe does.
             if UserDefaults.standard.bool(forKey: "summarizeFirst"),
@@ -194,7 +217,8 @@ struct WorkspaceScreen: View {
             #endif
         }
         // This screen is right behind what it opens, so Back is the way here.
-        .navigationDestination(item: $opened) { $0.screen.makesRoomForConnectionToast().environment(\.offersWorkspace, false) }
+        .navigationDestination(isPresented: $showsWorktrees) { WorktreesScreen(key: key).makesRoomForConnectionToast() }
+        .navigationDestination(item: $opened) { $0.screen.makesRoomForConnectionToast().environment(\.workspaceDestination, .dismiss) }
         // Keyed on the whole status, so a link that comes back at another
         // address loads again: a phone waking from sleep still shows the
         // address it had, and the first try there fails.
@@ -700,7 +724,7 @@ private struct ComputerRow: View {
 }
 
 /// The workspace's pull request: its number, its state as an icon, and
-/// a link out to it.
+/// a link to it, opened where Settings › Open Links In says.
 private struct PullRequestRow: View {
     var pullRequest: Home.PullRequest
 

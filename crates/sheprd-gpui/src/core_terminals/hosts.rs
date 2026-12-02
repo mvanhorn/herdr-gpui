@@ -120,7 +120,7 @@ impl CoreTerminals {
 
     /// Whether `host`'s core is connected now.
     pub(crate) fn answers(&self, host: &Host) -> bool {
-        self.backend_of(host).is_some()
+        self.backend_of(host).is_some() || self.infos_of(host).is_some_and(Infos::tmux_available)
     }
 
     pub(super) fn infos_of(&self, host: &Host) -> Option<&Infos> {
@@ -161,12 +161,51 @@ impl CoreTerminals {
         self.backend_of(host)
     }
 
+    pub(crate) fn active_terminal(&self, tab: TabId) -> Option<&TerminalId> {
+        Some(&self.tabs.get(&tab)?.active)
+    }
+
     /// Every terminal of `tab`, the panes a zoom hides included.
     pub(crate) fn tab_terminals(&self, tab: TabId) -> Vec<&TerminalId> {
         self.tabs
             .get(&tab)
             .map(|shown| shown.panes.terminals())
             .unwrap_or_default()
+    }
+
+    /// Live panes and observer flag of `tab`, when this window holds it.
+    pub(crate) fn tab_layout(&self, tab: TabId) -> Option<(&super::panes::Panes, bool)> {
+        self.tabs
+            .get(&tab)
+            .map(|shown| (&shown.panes, shown.observe))
+    }
+
+    /// Whether any pane of `tab` currently holds keyboard focus in `window`.
+    pub(crate) fn tab_holds_focus(&self, tab: TabId, window: &Window, cx: &gpui::App) -> bool {
+        self.views.iter().any(|((shown, _), view)| {
+            *shown == tab && view.read(cx).focus_handle().contains_focused(window, cx)
+        })
+    }
+
+    /// Saved deferred focus target, so background tab closes can preserve it.
+    pub(crate) fn focus_wanted(&self) -> Option<TabId> {
+        self.focus_wanted
+    }
+
+    /// Restores a previously captured deferred focus target.
+    pub(crate) fn set_focus_wanted(&mut self, tab: Option<TabId>) {
+        self.focus_wanted = tab;
+    }
+
+    /// Applies a fresh authoritative core terminal listing for `host`.
+    pub(crate) fn apply_core_list(
+        &mut self,
+        host: &Host,
+        list: Vec<TerminalInfo>,
+        read_at: Instant,
+    ) -> bool {
+        self.infos_of_mut(host)
+            .is_some_and(|infos| infos.apply_core_list(list, read_at))
     }
 
     /// The tabs of the kept workspace `workspace` on `scope`'s host that
@@ -276,6 +315,19 @@ impl CoreTerminals {
             .insert(tab, super::TabPanes::new(host, panes, false));
     }
 
+    /// Shows a multi-pane layout of `host`'s core in `tab` for tests.
+    #[cfg(test)]
+    pub(crate) fn show_panes_on_host_for_test(
+        &mut self,
+        tab: TabId,
+        host: Host,
+        panes: super::panes::Panes,
+        observe: bool,
+    ) {
+        self.tabs
+            .insert(tab, super::TabPanes::new(host, panes, observe));
+    }
+
     /// A terminal for `purpose` on `host` that started as `outcome` says,
     /// waiting to be placed.
     #[cfg(test)]
@@ -286,31 +338,56 @@ impl CoreTerminals {
         outcome: Result<TerminalInfo, sheprd_core_client::Error>,
     ) {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let _ = send.send(super::start::Outcome::unwatched(outcome));
+        let _ = send.send(super::start::Outcome::unwatched(
+            outcome.map_err(Into::into),
+        ));
         self.starting = Some((purpose, host, receive));
     }
 
     /// Whether a started terminal waits to be placed.
-    // Only the lifecycle tests, which need Unix sockets, use it.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn is_starting(&self) -> bool {
         self.starting.is_some()
     }
 
     /// Reads what each core reports while any of its tabs is known, for
     /// split chrome and the sidebar's rows. True when what is known changed.
-    pub(super) fn poll_infos(&mut self, now: Instant, dispatching: bool) -> bool {
+    pub(super) fn poll_infos(
+        &mut self,
+        now: Instant,
+        dispatching: bool,
+        tmux_preferred: bool,
+    ) -> bool {
         let mut changed = false;
         for host in self.hosts() {
+            if !self
+                .infos_of(&host)
+                .is_some_and(|infos| infos.needs_poll(now))
+            {
+                continue;
+            }
             // This computer's core is read while it answers, tabs or not:
             // a phone may start a terminal there for one of its workspaces
             // (`adopt`), and its stand-in shell runs agents too.
             let listed = dispatching
                 || host == Host::Local
                 || self.tabs.values().any(|shown| shown.host == host);
-            let backend = listed.then(|| self.backend_of(&host).cloned()).flatten();
+            let core = listed
+                .then(|| self.backend_of(&host).cloned())
+                .flatten()
+                .map(super::provider::Provider::Core);
+            let tmux = if cfg!(feature = "tmux")
+                && ((host == Host::Local && tmux_preferred)
+                    || self.tabs.values().any(|shown| {
+                        shown.host == host
+                            && shown.panes.terminals().into_iter().any(TerminalId::is_tmux)
+                    })) {
+                self.tmux_on(&host, 0)
+            } else {
+                None
+            };
             if let Some(infos) = self.infos_of_mut(&host) {
-                changed |= infos.poll(backend.as_ref(), now);
+                changed |= infos.poll(core, tmux, now);
             }
         }
         changed
@@ -329,7 +406,7 @@ impl CoreTerminals {
         let tabs = &self.tabs;
         self.views
             .retain(|(tab, _), _| tabs.get(tab).is_none_or(|shown| shown.host != *host));
-        self.wanted.retain(|(_, wanted, _, _)| wanted != host);
+        self.wanted.retain(|wanted| &wanted.host != host);
         if self
             .starting
             .as_ref()
@@ -341,14 +418,16 @@ impl CoreTerminals {
 
     /// Whether a terminal waits for `host`'s core to connect.
     pub(super) fn waits_on(&self, host: &Host) -> bool {
-        self.wanted.iter().any(|(_, wanted, ..)| wanted == host)
+        self.wanted.iter().any(|wanted| {
+            &wanted.host == host && wanted.backend != crate::config::TerminalBackend::Tmux
+        })
     }
 
     /// How many agents `host`'s core last reported working, for ranking
     /// hosts by how busy they are. Dispatch samples connected cores even
     /// without open tabs; a disconnected core contributes no stale load.
     pub(crate) fn working(&self, host: &Host) -> u32 {
-        if !self.is_connected(host) {
+        if !self.answers(host) {
             return 0;
         }
         self.infos_of(host).map_or(0, Infos::working)
@@ -371,7 +450,9 @@ impl SheprdWindow {
     /// attached anew; nothing is started or replayed.
     pub(super) fn poll_core_hubs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = self.forget_stale_core_hosts(cx);
-        if self.dispatch_sampling() {
+        if self.dispatch_sampling()
+            && self.config.terminal_backend != crate::config::TerminalBackend::Tmux
+        {
             let hosts: Vec<_> = self
                 .endpoints
                 .iter()
@@ -404,23 +485,7 @@ impl SheprdWindow {
             }
             changed = true;
             if connected && self.core_terminals.backend_of(&host).is_none() {
-                let terminals = &self.core_terminals;
-                let fallback = (host == Host::Local)
-                    .then(|| match &terminals.fallback {
-                        super::fallback::Fallback::Shown(view) => Some(view.clone()),
-                        _ => None,
-                    })
-                    .flatten();
-                let views: Vec<_> = terminals
-                    .views
-                    .iter()
-                    .filter(|((tab, _), _)| terminals.host_of(*tab) == host)
-                    .map(|(_, view)| view.clone())
-                    .chain(fallback)
-                    .collect();
-                for view in views {
-                    view.update(cx, |view, cx| view.set_stale(cx));
-                }
+                self.stale_core_views(&host, cx);
             }
             let failed = match self.core_terminals.hub_of(&host).map(Hub::state) {
                 Some(State::Unavailable(error)) => Some(std::sync::Arc::clone(error)),
@@ -429,13 +494,14 @@ impl SheprdWindow {
             // Every terminal waiting for a core that cannot start is
             // dropped, and the user is told once.
             if let Some(error) = failed {
-                let (here, others) =
-                    std::mem::take(&mut self.core_terminals.wanted)
-                        .into_iter()
-                        .partition::<VecDeque<_>, _>(|(_, wanted, _, _)| *wanted == host);
+                let (here, others) = std::mem::take(&mut self.core_terminals.wanted)
+                    .into_iter()
+                    .partition::<VecDeque<_>, _>(|wanted| {
+                    wanted.host == host && wanted.backend != crate::config::TerminalBackend::Tmux
+                });
                 self.core_terminals.wanted = others;
-                if let Some((purpose, ..)) = here.into_iter().next() {
-                    self.core_unavailable(purpose, &error, window, cx);
+                if let Some(wanted) = here.into_iter().next() {
+                    self.core_unavailable(wanted.purpose, &error, window, cx);
                 }
             }
         }
@@ -443,6 +509,41 @@ impl SheprdWindow {
             self.start_core_shell();
             cx.notify();
         }
+    }
+
+    /// Marks every Herdr 2 view of `host`, the stand-in shell's included, as
+    /// on a link that ended, so each attaches again once the hub has a core.
+    fn stale_core_views(&mut self, host: &Host, cx: &mut Context<Self>) {
+        let terminals = &self.core_terminals;
+        let fallback = (*host == Host::Local)
+            .then(|| match &terminals.fallback {
+                super::fallback::Fallback::Shown(_, view)
+                    if !view.read(cx).terminal().is_tmux() =>
+                {
+                    Some(view.clone())
+                }
+                _ => None,
+            })
+            .flatten();
+        let views: Vec<_> = terminals
+            .views
+            .iter()
+            .filter(|((tab, id), _)| terminals.host_of(*tab) == *host && !id.is_tmux())
+            .map(|(_, view)| view.clone())
+            .chain(fallback)
+            .collect();
+        for view in views {
+            view.update(cx, |view, cx| view.set_stale(cx));
+        }
+    }
+
+    /// Takes `core`, a link a start made to the core it restarted or found
+    /// restarted (`super::heal`), as this computer's. The views on the old
+    /// link are marked stale first: it may have ended before a poll saw it,
+    /// and then none would notice, so they would never attach again.
+    pub(super) fn adopt_local_core(&mut self, core: CoreBackend, cx: &mut Context<Self>) {
+        self.stale_core_views(&Host::Local, cx);
+        self.core_terminals.hub.adopt(core);
     }
 
     /// Tells the user why a terminal wanted for `purpose` did not start. A
@@ -486,7 +587,10 @@ impl SheprdWindow {
         // shown, since the Herdr tab opens in the focused workspace.
         if error.core_missing()
             && let Purpose::Tab {
-                scope, workspace, ..
+                scope,
+                workspace,
+                focus: true,
+                ..
             } = &purpose
             && self
                 .browser_key()
@@ -526,9 +630,12 @@ impl SheprdWindow {
     }
 
     /// Where the saved device `scope` names connects now.
+    /// A paused device names none, so its hub goes and no new one opens
+    /// until it is resumed.
     pub(crate) fn saved_target(&self, scope: &Scope) -> Option<&ConnectTarget> {
         self.endpoints
             .iter()
+            .filter(|endpoint| endpoint.enabled)
             .find(|endpoint| crate::browser::scope(endpoint) == *scope)
             .map(|endpoint| &endpoint.connection.target)
     }

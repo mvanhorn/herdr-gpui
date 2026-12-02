@@ -1,5 +1,8 @@
 //! The registry of this process's shared masters (see the parent module).
-use super::{BACKOFF, IDLE, Lane, MAX_BACKOFF, READY_TIMEOUT};
+use super::{
+    BACKOFF, IDLE, Lane, MAX_BACKOFF, MAX_RELAY_BACKOFF, READY_TIMEOUT, RELAY_BACKOFF,
+    RELAY_STREAM_CHANNELS,
+};
 use crate::control_dir::{ControlDir, control_path};
 use std::{
     collections::{HashMap, HashSet},
@@ -87,10 +90,14 @@ struct Host {
     phase: Phase,
     /// Failed starts in a row, which lengthen the backoff.
     failures: u32,
+    /// The last start found a master of the user's own, which commands
+    /// connecting directly ride without another login.
+    user_master: bool,
     /// Bumped when the host's masters are retired, so a master that was
     /// starting at the time is not handed out once it is ready.
     generation: u64,
-    /// At most one that is not retired; retired ones only drain.
+    /// At most [`Lane::masters`] that are not retired; retired ones only
+    /// drain.
     masters: Vec<Master>,
 }
 
@@ -99,6 +106,14 @@ struct Master {
     id: u64,
     socket: PathBuf,
     channels: usize,
+    /// Open `Lane::Stream` channels on this master, tracked separately so
+    /// long-lived relay streams across multiple windows cannot consume the
+    /// channels reserved for `Quick`/`Bulk` commands.
+    stream_channels: usize,
+    /// Dynamic port forwards (`-O forward -L`) active on this master. TCP
+    /// forwards do not count against sshd's `MaxSessions` session limit, but
+    /// keep the master alive across idle sweeps.
+    forwards: usize,
     retired: bool,
     last_used: Instant,
     process: Process,
@@ -178,6 +193,7 @@ pub(crate) struct Channel {
     registry: Arc<Registry>,
     key: Key,
     id: u64,
+    stream: bool,
     pub(super) socket: PathBuf,
 }
 
@@ -190,10 +206,64 @@ impl Drop for Channel {
             .and_then(|host| host.masters.iter_mut().find(|m| m.id == self.id))
         {
             master.channels = master.channels.saturating_sub(1);
+            if self.stream {
+                master.stream_channels = master.stream_channels.saturating_sub(1);
+            }
             master.last_used = now;
         }
         sweep(&mut hosts, now, self.registry.idle);
         self.registry.changed.notify_all();
+    }
+}
+
+/// One active dynamic port forward on a shared master. Keeps the master alive
+/// until dropped without consuming one of its `MaxSessions` channel slots.
+#[derive(Debug)]
+pub(crate) struct ForwardLease {
+    registry: Arc<Registry>,
+    key: Key,
+    id: u64,
+    pub(crate) socket: PathBuf,
+}
+
+impl ForwardLease {
+    /// Whether the master backing this forward is still running. Never blocks.
+    pub(crate) fn master_alive(&self) -> bool {
+        let mut hosts = self.registry.lock();
+        hosts
+            .get_mut(&self.key)
+            .and_then(|host| host.masters.iter_mut().find(|m| m.id == self.id))
+            .is_some_and(|master| !master.exited())
+    }
+}
+
+impl Drop for ForwardLease {
+    fn drop(&mut self) {
+        let mut hosts = self.registry.lock();
+        let now = Instant::now();
+        if let Some(master) = hosts
+            .get_mut(&self.key)
+            .and_then(|host| host.masters.iter_mut().find(|m| m.id == self.id))
+        {
+            master.forwards = master.forwards.saturating_sub(1);
+            master.last_used = now;
+        }
+        sweep(&mut hosts, now, self.registry.idle);
+        self.registry.changed.notify_all();
+    }
+}
+
+/// Through a relay, a desktop's dial key holds only a few concurrent sessions
+/// across all hosts (`sheprd_relay`'s `max_sessions_per_key` defaults to 4).
+/// Giving one host separate `Quick`, `Bulk`, and `Stream` masters (up to four)
+/// fills that cap on its own and crowds out chats and other hosts. Collapsing
+/// all lanes onto one shared master keeps every host's side traffic and
+/// multiplexed chats on a single relay session.
+fn effective_lane(target: &str, lane: Lane) -> Lane {
+    if crate::relay_host::is_relay_target(target) {
+        Lane::Quick
+    } else {
+        lane
     }
 }
 
@@ -214,9 +284,12 @@ impl Registry {
         self.hosts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A channel on `target`'s `lane` master, starting one if there is none.
-    /// `None` means connect directly: the master is full, failed recently, or
-    /// was not ready by `deadline` or before `cancelled`.
+    /// A channel on one of `target`'s `lane` masters, starting one when
+    /// every master is full and the lane may have another. `None` means
+    /// connect directly: every master the lane may have is full, one failed
+    /// recently, or none was ready by `deadline` or before `cancelled`.
+    /// On a relay host, all lanes share one master and wait briefly for a
+    /// free channel rather than opening a direct relay dial.
     pub(crate) fn open(
         self: &Arc<Self>,
         target: &str,
@@ -224,19 +297,89 @@ impl Registry {
         deadline: Instant,
         cancelled: impl Fn() -> bool,
     ) -> Option<Channel> {
-        let key = (target.to_owned(), lane);
+        let relay = crate::relay_host::is_relay_target(target);
+        let effective = effective_lane(target, lane);
+        let key = (target.to_owned(), effective);
+        let mut hosts = self.lock();
+        let stream = lane == Lane::Stream;
+        loop {
+            if cancelled() {
+                return None;
+            }
+            let now = Instant::now();
+            sweep(&mut hosts, now, self.idle);
+            let host = hosts.entry(key.clone()).or_default();
+            let live = host.masters.iter().filter(|m| !m.retired).count();
+            if let Some(master) = host.masters.iter_mut().find(|m| {
+                !m.retired
+                    && m.channels < effective.channels()
+                    && (!relay || !stream || m.stream_channels < RELAY_STREAM_CHANNELS)
+            }) {
+                master.channels += 1;
+                if stream {
+                    master.stream_channels += 1;
+                }
+                master.last_used = now;
+                return Some(Channel {
+                    registry: self.clone(),
+                    id: master.id,
+                    stream,
+                    socket: master.socket.clone(),
+                    key,
+                });
+            }
+            if live >= effective.masters() {
+                if !relay {
+                    return None;
+                }
+            } else {
+                match host.phase {
+                    Phase::Direct { until } if now < until => return None,
+                    Phase::Starting => {}
+                    Phase::Free | Phase::Direct { .. } => {
+                        host.phase = Phase::Starting;
+                        if !self.start(key.clone(), host.generation) {
+                            host.phase = Phase::Direct {
+                                until: now + if relay { RELAY_BACKOFF } else { BACKOFF },
+                            };
+                            return None;
+                        }
+                    }
+                }
+            }
+            if cancelled() {
+                return None;
+            }
+            let left = deadline.checked_duration_since(now)?;
+            hosts = self
+                .changed
+                .wait_timeout(hosts, left.min(POLL))
+                .map_or_else(|error| error.into_inner().0, |(hosts, _)| hosts);
+        }
+    }
+
+    /// A forward lease on `target`'s shared master, starting one if none is up.
+    /// Does not consume one of the master's `MaxSessions` session channel slots.
+    pub(crate) fn open_forward(
+        self: &Arc<Self>,
+        target: &str,
+        deadline: Instant,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<ForwardLease> {
+        let relay = crate::relay_host::is_relay_target(target);
+        let key = (target.to_owned(), effective_lane(target, Lane::Quick));
         let mut hosts = self.lock();
         loop {
+            if cancelled() {
+                return None;
+            }
             let now = Instant::now();
             sweep(&mut hosts, now, self.idle);
             let host = hosts.entry(key.clone()).or_default();
             if let Some(master) = host.masters.iter_mut().find(|m| !m.retired) {
-                if master.channels >= lane.channels() {
-                    return None;
-                }
-                master.channels += 1;
+                master.forwards += 1;
                 master.last_used = now;
-                return Some(Channel {
+                return Some(ForwardLease {
                     registry: self.clone(),
                     id: master.id,
                     socket: master.socket.clone(),
@@ -250,7 +393,7 @@ impl Registry {
                     host.phase = Phase::Starting;
                     if !self.start(key.clone(), host.generation) {
                         host.phase = Phase::Direct {
-                            until: now + BACKOFF,
+                            until: now + if relay { RELAY_BACKOFF } else { BACKOFF },
                         };
                         return None;
                     }
@@ -267,8 +410,26 @@ impl Registry {
         }
     }
 
-    /// See `super::bridge_connecting`.
-    pub(crate) fn bridge_connecting(&self, target: &str, session: &str) {
+    /// Whether `target`'s `lane` commands ride a master of the user's own:
+    /// the last attempt to start one of this process's found one, and it
+    /// still answers. One that has since closed is forgotten, so a command
+    /// counting on it never opens a login of its own instead. Asks `ssh`,
+    /// locally: call it off the UI thread.
+    pub(crate) fn rides_user_master(&self, target: &str, lane: Lane) -> bool {
+        let key = (target.to_owned(), effective_lane(target, lane));
+        let found = self.lock().get(&key).is_some_and(|host| host.user_master);
+        if !found || user_master_alive(&self.program, target) {
+            return found;
+        }
+        if let Some(host) = self.lock().get_mut(&key) {
+            host.user_master = false;
+        }
+        false
+    }
+
+    /// See `super::bridge_connecting`. True when it is a reconnect, which
+    /// retired the host's masters.
+    pub(crate) fn bridge_connecting(&self, target: &str, session: &str) -> bool {
         let first = self
             .bridges
             .lock()
@@ -276,6 +437,55 @@ impl Registry {
             .insert((target.to_owned(), session.to_owned()));
         if !first {
             self.retire(target);
+        }
+        !first
+    }
+
+    /// A bridge to `target` authenticated and connected, proving SSH works
+    /// now. Clear any start backoff on its lanes (unless the user's own
+    /// master was found) so commands and chats do not wait out an earlier
+    /// outage once the host is reachable again.
+    pub(crate) fn bridge_connected(&self, target: &str) {
+        let mut hosts = self.lock();
+        let mut woke = false;
+        for ((host_target, _), host) in hosts.iter_mut() {
+            if host_target == target
+                && !host.user_master
+                && matches!(host.phase, Phase::Direct { .. })
+            {
+                host.phase = Phase::Free;
+                host.failures = 0;
+                woke = true;
+            }
+        }
+        if woke {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Starts a shared master for `target` in the background when none is up
+    /// or starting, so the first command or chat arrives on a warm socket.
+    /// Never blocks, and respects any active backoff or user master.
+    pub(crate) fn warm(self: &Arc<Self>, target: &str) {
+        let relay = crate::relay_host::is_relay_target(target);
+        let key = (target.to_owned(), effective_lane(target, Lane::Quick));
+        let mut hosts = self.lock();
+        let now = Instant::now();
+        sweep(&mut hosts, now, self.idle);
+        let host = hosts.entry(key.clone()).or_default();
+        if host.user_master || host.masters.iter().any(|m| !m.retired) {
+            return;
+        }
+        match host.phase {
+            Phase::Starting => return,
+            Phase::Direct { until } if now < until => return,
+            Phase::Free | Phase::Direct { .. } => {}
+        }
+        host.phase = Phase::Starting;
+        if !self.start(key, host.generation) {
+            host.phase = Phase::Direct {
+                until: now + if relay { RELAY_BACKOFF } else { BACKOFF },
+            };
         }
     }
 
@@ -319,6 +529,7 @@ impl Registry {
                         host.masters.push(master);
                         host.phase = Phase::Free;
                         host.failures = 0;
+                        host.user_master = false;
                         registry.watch_idle();
                     }
                     Err(error) => {
@@ -330,11 +541,12 @@ impl Registry {
                         );
                         // The user's own master is no failed login: look
                         // again at the base interval.
-                        if !matches!(error, StartError::UserMaster) {
+                        host.user_master = matches!(error, StartError::UserMaster);
+                        if !host.user_master {
                             host.failures = host.failures.saturating_add(1);
                         }
                         host.phase = Phase::Direct {
-                            until: Instant::now() + backoff(host.failures),
+                            until: Instant::now() + backoff_for(&key.0, host.failures),
                         };
                     }
                 }
@@ -381,7 +593,7 @@ fn stop_idle(registry: &Weak<Registry>) {
             // A master that goes idle later expires no sooner than `idle`
             // from now.
             masters()
-                .filter(|master| master.channels == 0)
+                .filter(|master| master.channels == 0 && master.forwards == 0)
                 .map(|master| (master.last_used + registry.idle).saturating_duration_since(now))
                 .min()
                 .unwrap_or(registry.idle)
@@ -393,8 +605,9 @@ fn stop_idle(registry: &Weak<Registry>) {
     }
 }
 
-/// Stops masters that exited, and ones with no channels that are retired or
-/// have been unused for `idle`. Forgets hosts with nothing left to remember.
+/// Stops masters that exited, and ones with no channels or forwards that are
+/// retired or have been unused for `idle`. Forgets hosts with nothing left to
+/// remember.
 fn sweep(hosts: &mut HashMap<Key, Host>, now: Instant, idle: Duration) {
     for host in hosts.values_mut() {
         host.masters.retain_mut(|master| {
@@ -402,7 +615,9 @@ fn sweep(hosts: &mut HashMap<Key, Host>, now: Instant, idle: Duration) {
                 tracing::info!(category = "ssh_mux", "SSH master ended");
                 return false;
             }
-            master.channels > 0 || !(master.retired || now.duration_since(master.last_used) >= idle)
+            master.channels > 0
+                || master.forwards > 0
+                || !(master.retired || now.duration_since(master.last_used) >= idle)
         });
     }
     hosts.retain(|_, host| !host.masters.is_empty() || !matches!(host.phase, Phase::Free));
@@ -414,18 +629,40 @@ fn backoff(failures: u32) -> Duration {
     BACKOFF.saturating_mul(1 << doublings).min(MAX_BACKOFF)
 }
 
+/// [`backoff`] for a relay target, capped at [`MAX_RELAY_BACKOFF`].
+fn relay_backoff(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    RELAY_BACKOFF
+        .saturating_mul(1 << doublings)
+        .min(MAX_RELAY_BACKOFF)
+}
+
+fn backoff_for(target: &str, failures: u32) -> Duration {
+    if crate::relay_host::is_relay_target(target) {
+        relay_backoff(failures)
+    } else {
+        backoff(failures)
+    }
+}
+
 /// How long asking for the user's own master may take; it is local.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether a master of the user's own (their `ControlPath`) serves
+/// `target` now. The question is local: `ssh -O check` asks the socket.
+fn user_master_alive(program: &OsString, target: &str) -> bool {
+    let mut check = crate::environment::command(&program.to_string_lossy());
+    check.args(["-O", "check", "--", target]);
+    let checked = crate::ssh::run(&mut check, CHECK_TIMEOUT, || false);
+    matches!(checked, Ok((status, _)) if status.success())
+}
 
 /// Starts a master and waits until it has authenticated, which is when it
 /// creates its control socket. A host with a live master from the user's own
 /// config gets none: commands connecting directly ride that one, which may
 /// have been authenticated interactively where this master cannot be.
 fn launch(program: &OsString, target: &str, lane: Lane, id: u64) -> Result<Master, StartError> {
-    let mut check = crate::environment::command(&program.to_string_lossy());
-    check.args(["-O", "check", "--", target]);
-    let checked = crate::ssh::run(&mut check, CHECK_TIMEOUT, || false);
-    if matches!(checked, Ok((status, _)) if status.success()) {
+    if !crate::relay_host::is_relay_target(target) && user_master_alive(program, target) {
         return Err(StartError::UserMaster);
     }
     let dir = ControlDir::create("herdr-mux").map_err(StartError::Directory)?;
@@ -446,6 +683,8 @@ fn launch(program: &OsString, target: &str, lane: Lane, id: u64) -> Result<Maste
         id,
         socket,
         channels: 0,
+        stream_channels: 0,
+        forwards: 0,
         retired: false,
         last_used: Instant::now(),
         process: Process {
@@ -475,11 +714,11 @@ fn launch(program: &OsString, target: &str, lane: Lane, id: u64) -> Result<Maste
 /// watchdog follows the pid it started, so neither `ControlPersist` nor the
 /// user's `ForkAfterAuthentication` may detach it. OpenSSH before 8.7 does
 /// not know that option and refuses to start, before dialing, so such a
-/// client connects directly as before. The quick lane compresses; the bulk
-/// lane's data is often compressed already.
+/// client connects directly as before. The quick and stream lanes compress;
+/// the bulk lane's data is often compressed already.
 pub(super) fn master_args(target: &str, lane: Lane, socket: &Path) -> Vec<String> {
     let compression = match lane {
-        Lane::Quick => "Compression=yes",
+        Lane::Quick | Lane::Stream => "Compression=yes",
         Lane::Bulk => "Compression=no",
     };
     let mut args = vec!["-N".to_owned(), "-T".to_owned()];

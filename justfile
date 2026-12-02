@@ -9,7 +9,7 @@ default:
 # the helpers the app finds beside itself (`sheprd-acp`, `sheprd-automate`) too.
 run-moonframe *args:
     cargo build --locked --release -p sheprd-acp -p sheprd-automate --target-dir target/moonframe
-    cargo run --locked --release -p sheprd-gpui --features moonframe-studio --target-dir target/moonframe -- {{args}}
+    SHEPRD_MOONFRAME=1 cargo run --locked --release -p sheprd-gpui --features moonframe-studio --target-dir target/moonframe -- {{args}}
 
 # Launch the bundle so macOS reads Sheprd's identity and privacy declarations.
 run *args:
@@ -118,7 +118,7 @@ test-perf budget="30":
 # --help` for more.
 bench-moonframe herdr rounds="3":
     cargo build --locked --release -p sheprd-gpui
-    scripts/bench_frames.py --herdr "{{herdr}}" --rounds "{{rounds}}" "classic=target/release/sheprd --classic" moonframe=target/release/sheprd
+    scripts/bench_frames.py --herdr "{{herdr}}" --rounds "{{rounds}}" "classic=target/release/sheprd --classic" "moonframe=/usr/bin/env SHEPRD_MOONFRAME=1 target/release/sheprd"
 
 # Compare UI variants written as GPUI code in `file` (the built-in demo when
 # empty) in a native window. "Send to agent" types the notes into the calling
@@ -192,8 +192,8 @@ bundle profile="release" features="":
         *) echo "Unknown profile: {{profile}} (release or debug)" >&2; exit 2 ;;
     esac
     app=target/{{profile}}/Sheprd.app
-    cargo build --locked $flags --target-dir target -p sheprd-gpui --features "{{features}}"
-    cargo build --locked $flags --target-dir target -p sheprd-acp -p sheprd-automate -p sheprd-remote-control
+    cargo build --locked $flags --target-dir target -p sheprd-gpui --features "{{features}}" -p sheprd-acp
+    cargo build --locked $flags --target-dir target -p sheprd-automate -p sheprd-remote-control
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     # Replace the executables rather than rewrite them in place: macOS keeps
     # a signed file's old signature with its inode, so reading the rewritten
@@ -222,10 +222,17 @@ bundle profile="release" features="":
         python3 scripts/release/fetch-herdr-core.py "$(rustc -vV | sed -n 's/^host: //p')" target/{{profile}} >/dev/null \
             || echo "warning: no herdr-core bundled; Herdr 2 terminals need one on PATH" >&2
     fi
-    rm -f "$app/Contents/MacOS/herdr-core"
-    if [ -f "$core" ]; then
-        cp "$core" "$app/Contents/MacOS/herdr-core"
-        codesign --force --sign - "$app/Contents/MacOS/herdr-core"
+    # Replace it only when the fetched copy is newer: a running core spawns
+    # its terminal holder from its own path and refuses one whose file
+    # changed, so re-copying the same pinned binary on every bundle broke
+    # Herdr 2 terminals until `hc server restart`.
+    bundled="$app/Contents/MacOS/herdr-core"
+    if [ ! -f "$core" ]; then
+        rm -f "$bundled"
+    elif [ ! -f "$bundled" ] || [ "$core" -nt "$bundled" ]; then
+        rm -f "$bundled"
+        cp "$core" "$bundled"
+        codesign --force --sign - "$bundled"
     fi
     for helper in acp automate remote-control nearby; do
         rm -f "$app/Contents/MacOS/herdr-$helper"
@@ -289,6 +296,7 @@ ios-fleet-ffi:
 
 # Swift package tests, against the fixtures the daemon's Rust tests write.
 ios-test: ios-fleet-ffi
+    PYTHONDONTWRITEBYTECODE=1 python3 ios/tools/test_next_build.py
     PYTHONDONTWRITEBYTECODE=1 python3 ios/tools/test_testflight_notes.py
     PYTHONDONTWRITEBYTECODE=1 python3 ios/tools/test_signing.py
     cd ios/SheprdRemoteCore && swift test
@@ -323,6 +331,18 @@ ios-testflight: ios-fleet-ffi
 # Render the native screen mockups in a headless simulator.
 ios-mockups appearance="dark" round="2":
     ios/Mockups/render.sh {{appearance}} {{round}}
+
+# The Android app (android/README.md).
+android-fleet-ffi:
+    bash android/tools/build-fleet-ffi.sh
+
+# Pure-JVM Kotlin module tests against the daemon's Rust fixtures and vectors.
+android-test:
+    cd android && ./gradlew :core-tunnel:test :core-model:test :core-nearby:test :core-relay:test :core-terminal:test :core-github:test :core-voice:test :core-fleet-log:test
+
+# Assemble the Android debug APK.
+android-build:
+    cd android && ./gradlew :app:assembleDebug
 
 test-mockup-wait:
     python3 .claude/skills/gpui-mockup/scripts/test_wait.py
@@ -405,11 +425,19 @@ relays-remove endpoint:
     python3 scripts/relays.py remove {{relays_list}} "{{endpoint}}"
     just relays-sign
 
+# Create open public relays at REGION.relay.sheprd.org, then check them; publishes nothing.
+relays-deploy +regions:
+    bash scripts/public-relays.sh deploy {{regions}}
+
+# Wait for public relays' DNS, HTTPS, and QUIC, then print their relays-add lines.
+relays-check +regions:
+    bash scripts/public-relays.sh check {{regions}}
+
 # Re-stamp and re-sign the list as it is, before it expires.
 relays-sign:
     python3 scripts/relays.py stamp {{relays_list}}
     gpg --local-user {{relays_key}} --armor --detach-sign --yes --output {{relays_list}}.asc {{relays_list}}
-    cargo run --quiet --locked -p sheprd-relay --no-default-features --features signed-directory --example relays -- {{relays_list}} --asc {{relays_list}}.asc
+    cargo run --quiet --locked -p sheprd-relay-directory --example relays -- {{relays_list}} --asc {{relays_list}}.asc
 
 # The relay's DigitalOcean user data picks the right domain.
 test-relay-deploy:

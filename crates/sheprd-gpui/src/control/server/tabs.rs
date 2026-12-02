@@ -2,6 +2,7 @@
 //! of `browser`: the app's own tabs, which the `browser::Store` keeps for
 //! every window.
 mod arrive;
+pub(crate) mod finished;
 mod machine_agent;
 mod machine_claims;
 mod machine_remote;
@@ -34,7 +35,17 @@ pub(super) fn serve(
         return;
     }
     match call.op {
-        TabOp::List { pages } => incoming.respond(list(pages, cx)),
+        TabOp::List {
+            pages,
+            workspace: true,
+        } => incoming.respond(finished::list_local_workspace(&caller, pages, cx)),
+        TabOp::List {
+            pages,
+            workspace: false,
+        } => incoming.respond(list(pages, cx)),
+        TabOp::CloseFinished { ids, dry_run } => {
+            finished::close_finished_local(caller, ids, dry_run, incoming, watches, cx)
+        }
         TabOp::Focus { id } => incoming.respond(focus(&caller, id, cx)),
         TabOp::Close { id } => incoming.respond(close(&caller, id, cx)),
         TabOp::Navigate { id, url } => incoming.respond(page::navigate(&caller, id, &url, cx)),
@@ -43,9 +54,9 @@ pub(super) fn serve(
         TabOp::Text { id } => page::text(caller, id, incoming, watches, cx),
         TabOp::Screenshot { id, path } => page::screenshot(caller, id, path, incoming, watches, cx),
         TabOp::Zoom { id, change } => incoming.respond(page::zoom(&caller, id, change, cx)),
-        TabOp::Code { path, line } => arrive::code(&caller, &path, line, incoming, watches, cx),
+        TabOp::Code { path, line } => arrive::code(&caller, &path, line, incoming, cx),
         TabOp::Edit { path, line } => arrive::edit(&caller, &path, line, incoming, watches, cx),
-        TabOp::Devices => arrive::devices(&caller, incoming, watches, cx),
+        TabOp::Devices => arrive::devices(&caller, incoming, cx),
         TabOp::Machine { name } => arrive::machine(&caller, name, false, incoming, watches, cx),
         TabOp::MachineSetup { name } => arrive::machine(&caller, name, true, incoming, watches, cx),
         op @ (TabOp::MachineAgent { .. }
@@ -102,8 +113,8 @@ pub(super) fn serve(
         TabOp::Orchestrator { repo, action } => {
             arrive::orchestrator(&caller, repo, action, incoming, watches, cx)
         }
-        TabOp::Review => arrive::review(&caller, incoming, watches, cx),
-        TabOp::Px0 => arrive::px0(&caller, incoming, watches, cx),
+        TabOp::Review => arrive::review(&caller, incoming, cx),
+        TabOp::Px0 => arrive::px0(&caller, incoming, cx),
     }
 }
 
@@ -163,6 +174,10 @@ fn info(tab: &Tab) -> TabInfo {
         workspace: tab.workspace_id.clone(),
         host: tab.scope.as_str().to_owned(),
         opened_by: tab.origin.clone(),
+        caller: false,
+        mirror: false,
+        panes: Vec::new(),
+        close_finished: None,
     }
 }
 
@@ -178,7 +193,7 @@ fn list(pages: bool, cx: &App) -> Response {
         })
         .unwrap_or_default();
     Response::Tab {
-        reply: Reply::Tabs { tabs },
+        reply: Reply::Tabs { tabs, omitted: 0 },
     }
 }
 

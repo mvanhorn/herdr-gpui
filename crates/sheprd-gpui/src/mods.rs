@@ -1,5 +1,5 @@
 //! Mods (`docs/mods-plan.md`): sandboxed Luau folders under
-//! `<config>/herdr/gpui-mods/` that add status bar items, sidebar sections,
+//! `<config>/sheprd/gpui-mods/` that add status bar items, sidebar sections,
 //! and palette commands. `herdr-mods` loads and checks them; this module runs
 //! each on a worker thread of its own and draws the trees they return.
 //!
@@ -52,6 +52,8 @@ pub(crate) struct Mods {
     pace: Pace,
     /// The right-hand panel's sections and motion; see `panel`.
     panel: panel::PanelState,
+    /// The built-in changed-files section in that panel.
+    pub(crate) changes: crate::changes_panel::ChangesPanel,
 }
 
 impl Default for Mods {
@@ -67,6 +69,7 @@ impl Default for Mods {
             offered: None,
             pace: Pace::new(STATE_GAP),
             panel: panel::PanelState::default(),
+            changes: crate::changes_panel::ChangesPanel::default(),
         }
     }
 }

@@ -78,10 +78,10 @@ impl SheprdWindow {
     /// window's poll task, never from a render or input path.
     pub(crate) fn update_git(&mut self) -> bool {
         let now = std::time::Instant::now();
-        let mut changed = self.git.track(self.git_input(), self.active, now);
         self.git.set_counted(
             self.config.sidebar_style.change_counts == crate::config::ChangeCounts::Local,
         );
+        let mut changed = self.git.track(self.git_input(), self.active, now);
         self.git.set_read_ahead(self.main_signed_in());
         self.git
             .track_listed(self.listed_git_inputs(), self.active, now);
@@ -102,7 +102,7 @@ impl SheprdWindow {
             .kept_checkout_inputs()
             .into_iter()
             .map(|(_, input)| input);
-        if !self.local_git_endpoint() {
+        if !self.local_git_endpoint(self.selected_endpoint) {
             return kept.collect();
         }
         self.live
@@ -110,11 +110,8 @@ impl SheprdWindow {
             .iter()
             .flat_map(|snapshot| snapshot.workspaces.iter())
             .filter_map(|workspace| {
-                crate::pull_request::repository_input(
-                    workspace.worktree.as_ref(),
-                    workspace.branch.as_deref(),
-                )
-                .ok()
+                crate::pull_request::workspace_input(workspace, &crate::pull_request::Origin::Local)
+                    .ok()
             })
             .chain(kept)
             .collect()
@@ -122,10 +119,9 @@ impl SheprdWindow {
 
     /// Local, owned daemon sockets only: the same trust boundary the PR lookup
     /// uses, because both run Git against the user's own checkouts.
-    fn local_git_endpoint(&self) -> bool {
-        self.selected_endpoint == 0
-            && self.live.local_daemon_peer
-            && self.live.status.is_connected()
+    pub(crate) fn local_git_endpoint(&self, index: usize) -> bool {
+        let live = self.live_at(index);
+        index == 0 && live.local_daemon_peer && live.status.is_connected()
     }
 
     /// The checkout the chrome acts on: the focused workspace's, when it is one
@@ -151,7 +147,7 @@ impl SheprdWindow {
                 .find(|(id, _)| id == front)
                 .map(|(_, input)| input);
         }
-        if !self.local_git_endpoint() {
+        if !self.local_git_endpoint(self.selected_endpoint) {
             return None;
         }
         let snapshot = self.live.snapshot.as_ref()?;
@@ -167,7 +163,12 @@ impl SheprdWindow {
                     .iter()
                     .find(|workspace| workspace.focused)
             })?;
-        crate::pull_request::workspace_input(workspace, &crate::pull_request::Origin::Local).ok()
+        super::pr::snapshot_workspace_input(
+            snapshot,
+            workspace,
+            &crate::pull_request::Origin::Local,
+        )
+        .ok()
     }
 
     pub(crate) fn open_git_menu(
@@ -270,7 +271,13 @@ impl SheprdWindow {
     ) -> Option<std::cell::Ref<'_, crate::pull_request::PullRequest>> {
         // The Git probe only tracks this machine's checkouts, read with its
         // main account.
-        let input = self.git.tracked()?;
+        self.checkout_pull_request(self.git.tracked()?)
+    }
+
+    pub(crate) fn checkout_pull_request(
+        &self,
+        input: &crate::pull_request::Input,
+    ) -> Option<std::cell::Ref<'_, crate::pull_request::PullRequest>> {
         let view = crate::pull_request::View {
             origin: crate::pull_request::Origin::Local,
             login: self.main_tokens()?.key(),

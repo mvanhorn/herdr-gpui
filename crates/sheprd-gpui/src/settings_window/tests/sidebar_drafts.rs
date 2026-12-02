@@ -49,7 +49,7 @@ fn slider_preview_reaches_windows_before_any_write_and_release_writes_once(
     cx: &mut TestAppContext,
 ) {
     let (source, view, cx, edits) = settings_with_source(cx);
-    cx.simulate_resize(size(px(960.), px(1400.)));
+    cx.simulate_resize(size(px(960.), px(1500.)));
     cx.update(|window, cx| crate::sidebar::layout_tests::full_draw(window, cx).clear(cx));
     let slider = cx.debug_bounds("sidebar-indent-control-slider").unwrap();
     let start = point(slider.left() + px(1.), slider.center().y);
@@ -226,7 +226,7 @@ fn host_rows_merge_configured_and_connected_hosts(cx: &mut TestAppContext) {
 #[gpui::test]
 fn host_colours_say_how_to_get_a_row_when_there_is_none(cx: &mut TestAppContext) {
     let (_, view, cx, _) = settings_with_source(cx);
-    cx.simulate_resize(size(px(960.), px(1400.)));
+    cx.simulate_resize(size(px(960.), px(1500.)));
     // The fixture's endpoint is not connected and no colour is configured.
     cx.update(|window, cx| crate::sidebar::layout_tests::full_draw(window, cx).clear(cx));
     let heading = cx.debug_bounds("sidebar-host-colours").unwrap();
@@ -248,7 +248,7 @@ fn host_colours_say_how_to_get_a_row_when_there_is_none(cx: &mut TestAppContext)
 #[gpui::test]
 fn reset_glyph_shows_only_for_an_override_and_commits_none(cx: &mut TestAppContext) {
     let (_, view, cx, edits) = settings_with_source(cx);
-    cx.simulate_resize(size(px(960.), px(1400.)));
+    cx.simulate_resize(size(px(960.), px(1500.)));
     cx.update(|window, cx| crate::sidebar::layout_tests::full_draw(window, cx).clear(cx));
     assert!(cx.debug_bounds("sidebar-indent-reset").is_none());
     view.update(cx, |view, cx| {
@@ -301,6 +301,33 @@ fn typed_hex_commits_on_enter_and_invalid_text_writes_nothing(cx: &mut TestAppCo
         vec![Preference::HostColor {
             host: "Archive".into(),
             color: Some(0xaabbcc)
+        }]
+    );
+}
+
+#[gpui::test]
+fn changing_pages_queues_a_typed_host_color_during_a_save(cx: &mut TestAppContext) {
+    let (_, view, cx, edits) = settings_with_source(cx);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.begin_hex_edit("Work", window, cx)));
+    let input = view.read_with(cx, |view, _| view.hex_edit.as_ref().unwrap().input.clone());
+    input.update(cx, |input, cx| input.set_text_selected("#123456", cx));
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.saving = true;
+            view.select_section(Section::Indicators, window, cx);
+            assert!(view.hex_edit.is_none());
+            assert!(view.sidebar_queued);
+            assert!(edits.lock().unwrap().is_empty());
+            view.saving = false;
+            view.finish_close(cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        *edits.lock().unwrap(),
+        [Preference::HostColor {
+            host: "Work".into(),
+            color: Some(0x123456),
         }]
     );
 }
@@ -472,7 +499,7 @@ fn a_reload_during_a_drag_keeps_an_external_edit_to_an_untouched_key(cx: &mut Te
     view.update(cx, |view, _| {
         view.controls.preference_io = Some(disk_io_from(edits.clone(), edited.clone()));
     });
-    cx.simulate_resize(size(px(960.), px(1400.)));
+    cx.simulate_resize(size(px(960.), px(1500.)));
     cx.update(|window, cx| crate::sidebar::layout_tests::full_draw(window, cx).clear(cx));
     let slider = cx.debug_bounds("sidebar-indent-control-slider").unwrap();
     let start = point(slider.left() + px(1.), slider.center().y);

@@ -8,6 +8,7 @@ mod accessibility;
 mod actions;
 mod agent_favorites;
 mod agent_guidance;
+mod agent_interactions;
 mod agent_notes;
 mod agent_read;
 mod agent_skill;
@@ -26,6 +27,7 @@ mod bundled;
 mod caffeine;
 mod caption;
 mod caret;
+mod changes_panel;
 mod chat;
 mod cli;
 mod close_modal;
@@ -108,6 +110,7 @@ mod machine;
 mod mark_layer;
 #[cfg(feature = "mcp")]
 mod mcp;
+mod memory;
 mod menu;
 mod menus;
 mod merged_cleanup;
@@ -156,15 +159,18 @@ mod settings_panel;
 mod settings_window;
 #[cfg(unix)]
 mod setup_relay;
+mod shared_checkout;
 mod sidebar;
 mod smooth_scroll;
 mod sound;
+mod space_origin;
 mod state;
 mod state_file;
 mod storage_warning;
 mod system_load;
 mod tab_layout;
 mod tab_menu;
+mod tailscale;
 mod taskbar;
 mod teleport;
 mod terminal;
@@ -180,8 +186,10 @@ mod truncate;
 mod update_panel;
 mod upload_chips;
 mod usage;
+mod voice;
 mod window;
 mod window_state;
+mod windows_host;
 mod words;
 mod worktree;
 mod worktree_banner;
@@ -245,7 +253,7 @@ use sheprd_remote::sprites;
 pub(crate) use {
     actions::{
         CheckForUpdates, Hide, HideOthers, Minimize, PlaySound, Quit, RunCommand, ShowAll,
-        ShowHerdrNotDetected, ShowLogs, ShowUpdatePreview, ZoomWindow, bind_keys,
+        ShowHerdrNotDetected, ShowLogs, ShowUpdatePreview, UpdateAllSheprd, ZoomWindow, bind_keys,
     },
     app::open_additional_window,
     constants::{APP_VERSION, RELEASE_BUILD, TAB_HEIGHT, TAB_WIDTH, WINDOW_TITLE},

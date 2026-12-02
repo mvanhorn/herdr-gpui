@@ -8,7 +8,7 @@ use crate::{
         Program,
         start::{self, AgentChoice, PROGRAM_ENV, command_line, locate_in, tab_params},
     },
-    sidebar::layout_tests::fixture_window,
+    sidebar::layout_tests::{fixture_window, full_draw},
     window::MockPeer,
     worktree_scripts::tests::connect,
 };
@@ -83,10 +83,18 @@ fn the_typed_line_names_only_the_agent() {
             command_line(Agent::Claude, AgentChoice::Open, None),
             r#" sh -c 'exec "$HERDR_ACP" --choose claude'"#
         );
+        assert_eq!(
+            command_line(Agent::Antigravity, AgentChoice::Open, None),
+            r#" sh -c 'exec "$HERDR_ACP" --choose antigravity'"#
+        );
     } else {
         assert_eq!(
             command_line(Agent::Claude, AgentChoice::Open, None),
             "& $env:HERDR_ACP --choose claude"
+        );
+        assert_eq!(
+            command_line(Agent::Antigravity, AgentChoice::Open, None),
+            "& $env:HERDR_ACP --choose antigravity"
         );
     }
 }
@@ -100,6 +108,7 @@ fn the_tab_carries_the_program_in_its_environment() {
         Agent::Codex,
         Some(Path::new("/opt/herdr-acp")),
         &none,
+        true,
     );
     assert_eq!(
         params,
@@ -112,11 +121,12 @@ fn the_tab_carries_the_program_in_its_environment() {
         Agent::Codex,
         Some(Path::new("/opt/herdr-acp")),
         &none,
+        true,
     );
     assert!(params.get("cwd").is_none());
     // A remote chat's tab carries no local path.
     assert!(
-        tab_params("w1", None, Agent::Codex, None, &none)
+        tab_params("w1", None, Agent::Codex, None, &none, true)
             .get("env")
             .is_none()
     );
@@ -137,6 +147,7 @@ fn the_chat_environment_goes_with_every_chat_tab() {
         Agent::Claude,
         Some(Path::new("/opt/herdr-acp")),
         &extra,
+        true,
     );
     assert_eq!(
         local["env"],
@@ -144,7 +155,7 @@ fn the_chat_environment_goes_with_every_chat_tab() {
             "HERDR_ACP": "/opt/herdr-acp"})
     );
     // On an SSH host too, without the local program.
-    let remote = tab_params("w1", None, Agent::Copilot, None, &extra);
+    let remote = tab_params("w1", None, Agent::Copilot, None, &extra, true);
     assert_eq!(remote["env"]["GH_HOST"], "mycompany.ghe.com");
     assert!(remote["env"].get("HERDR_ACP").is_none());
 }
@@ -188,12 +199,18 @@ fn a_new_chat_opens_a_tab_and_types_the_fixed_line(cx: &mut gpui::TestAppContext
             view.start_chat(Agent::Claude, None, None).unwrap();
             // One tab opens at a time, a script's included.
             assert!(view.script_slot_busy());
+            assert_eq!(
+                view.script_slot_status().as_deref(),
+                Some("Opening chat tab...")
+            );
             assert!(matches!(
                 view.start_chat(Agent::Codex, None, None),
                 Err(start::Error::SlotBusy)
             ));
         })
     });
+    cx.update(|window, cx| full_draw(window, cx).clear(cx));
+    assert!(cx.debug_bounds("tab-operation-status").is_some());
     let tab = peer.request();
     assert_eq!(tab["method"], "tab.create");
     assert_eq!(
@@ -209,6 +226,7 @@ fn a_new_chat_opens_a_tab_and_types_the_fixed_line(cx: &mut gpui::TestAppContext
             view.live.script_response = Some((id, Some(Ok(created))));
             view.poll_chat_start(cx);
             assert!(!view.chat_starting());
+            assert!(view.script_slot_status().is_none());
             assert!(view.flash.is_none(), "{:?}", view.flash);
             // Shown at once on a ready surface, or once it is ready.
             assert!(
@@ -217,6 +235,8 @@ fn a_new_chat_opens_a_tab_and_types_the_fixed_line(cx: &mut gpui::TestAppContext
             );
         })
     });
+    cx.update(|window, cx| full_draw(window, cx).clear(cx));
+    assert!(cx.debug_bounds("tab-operation-status").is_none());
     let typed = std::iter::repeat_with(|| peer.receive())
         .take(8)
         .find(|message| matches!(message, DaemonMessage::ClientShellPaneInput { .. }));
@@ -235,6 +255,68 @@ fn a_new_chat_opens_a_tab_and_types_the_fixed_line(cx: &mut gpui::TestAppContext
             ],
         }
     );
+}
+
+#[gpui::test]
+fn a_refused_chat_explains_the_tab_operation_is_still_pending(cx: &mut gpui::TestAppContext) {
+    let peer = MockPeer::advertising(&["tab.create"]);
+    let (view, cx) = cx.add_window_view(fixture_window);
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            local_window(view, &peer, cx);
+            view.start_chat(Agent::Claude, None, None).unwrap();
+            view.start_chat_or_flash(Agent::Antigravity, cx);
+            let (flash, _) = view.flash.as_ref().unwrap();
+            assert_eq!(flash, &crate::window::Flash::hint(flash.text.clone()));
+            assert!(flash.text.contains("This chat has not started"));
+        })
+    });
+}
+
+#[gpui::test]
+fn starting_and_finishing_a_chat_notifies_the_window_for_status_bar_redraws(
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut peer = MockPeer::advertising(&["tab.create"]);
+    let (view, cx) = cx.add_window_view(fixture_window);
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            local_window(view, &peer, cx);
+        })
+    });
+    cx.run_until_parked();
+
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let count = notified.clone();
+    let _observer = cx.update(|_, cx| cx.observe(&view, move |_, _| count.set(count.get() + 1)));
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.start_chat_or_flash(Agent::Claude, cx);
+        })
+    });
+    let after_start = notified.get();
+    assert!(
+        after_start > 0,
+        "starting a chat must notify the window to show status"
+    );
+    assert!(cx.debug_bounds("tab-operation-status").is_some());
+
+    let tab = peer.request();
+    let created = json!({"result":{"type":"tab_created",
+        "tab":{"tab_id":"w1:t9"},"root_pane":{"pane_id":"w1:p9"}}});
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let id = tab["id"].as_str().unwrap().to_owned();
+            view.live.script_response = Some((id, Some(Ok(created))));
+            view.poll_chat_start(cx);
+        })
+    });
+    assert!(
+        notified.get() > after_start,
+        "completing a chat start must notify the window to clear status"
+    );
+    assert!(cx.debug_bounds("tab-operation-status").is_none());
 }
 
 #[gpui::test]

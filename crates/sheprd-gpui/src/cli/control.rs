@@ -9,10 +9,12 @@ mod chat;
 mod exec;
 mod fleet;
 mod hosts;
+mod locks;
 mod machine_agent;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod memory;
+mod modal;
 mod mods;
 mod phone;
 mod remote;
@@ -35,9 +37,11 @@ pub use fleet::FleetCommand;
 pub use hosts::{
     AutomationCommand, CloudCommand, HostCommand, PortsCommand, PrCommand, SecurityCommand,
 };
+pub use locks::{LockCommand, LockHookCommand, LockHooksCommand};
 #[cfg(feature = "mcp")]
 pub use mcp::{McpClient, McpCommand};
 pub use memory::{MemoryAdd, MemoryCommand};
+pub use modal::ModalCommand;
 pub use mods::ModCommand;
 pub use phone::{PhoneCommand, PhoneTarget};
 pub use remote::RemoteCommand;
@@ -84,6 +88,8 @@ pub enum ControlCommand {
     Chat(ChatCommand),
     Px0,
     Labels(sheprd_remote_control::control::labels::Command),
+    /// Path-scoped tab file locks and managed agent lock hooks.
+    Lock(LockCommand),
     Notes(NotesCommand),
     Memory(MemoryCommand),
     /// `sheprd mcp`: an MCP server on stdio, or a client's configuration.
@@ -124,6 +130,8 @@ pub enum ControlCommand {
     Fleet(FleetCommand),
     /// The mods the window runs; `check` runs here.
     Mod(ModCommand),
+    /// Persistent window/global modals, secret vault, progress pill, runbooks, and cues.
+    Modal(ModalCommand),
     /// Agents driving a paired phone's app.
     Phone(PhoneCommand),
     Search {
@@ -211,6 +219,10 @@ pub const FAMILIES: &[(&str, &str)] = &[
         "labels",
         "Manage agent and worktree tags shown on paired phones",
     ),
+    (
+        "lock",
+        "Path-scoped file locks across tabs sharing a checkout",
+    ),
     ("notes", "Notes kept on worktrees"),
     (
         "memory",
@@ -278,6 +290,10 @@ pub const FAMILIES: &[(&str, &str)] = &[
     (
         "mod",
         "Mods: list, reload, read logs, or check a mod folder",
+    ),
+    (
+        "modal",
+        "Persistent window/global modals, secret vault, progress pill, runbooks, and cues",
     ),
     ("search", "Find a symbol or a file in the focused checkout"),
     ("config", "Sheprd settings: path, get, set, reload, check"),
@@ -415,6 +431,7 @@ fn command(family: &'static str, args: &mut Args) -> Result<ControlCommand, CliE
                 |_| CliError::InvalidValue(sheprd_remote_control::control::labels::USAGE),
             )?,
         ),
+        "lock" => ControlCommand::Lock(locks::command(args)?),
         "notes" => ControlCommand::Notes(work::notes(args)?),
         "memory" => ControlCommand::Memory(memory::memory(args)?),
         #[cfg(feature = "mcp")]
@@ -454,6 +471,7 @@ fn command(family: &'static str, args: &mut Args) -> Result<ControlCommand, CliE
         "fleet" => ControlCommand::Fleet(fleet::fleet(args)?),
         "phone" => ControlCommand::Phone(phone::phone(args)?),
         "mod" => ControlCommand::Mod(mods::command(args)?),
+        "modal" => ControlCommand::Modal(modal::command(args)?),
         "search" => {
             let files = match args.verb().as_ref().and_then(|verb| verb.to_str()) {
                 Some("symbol" | "symbols") => false,

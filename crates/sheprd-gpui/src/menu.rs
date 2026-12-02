@@ -18,6 +18,8 @@ mod git;
 mod git_restack;
 mod github;
 pub(crate) mod gitlab;
+pub(crate) mod lock_inspect;
+mod lock_unlock;
 mod mute;
 mod open_checkout;
 mod open_link;
@@ -39,11 +41,14 @@ mod version_mismatch;
 mod whats_new;
 mod workspace;
 mod workspace_close;
+pub(crate) mod worktree_backend;
 mod worktree_note;
 mod worktree_open;
 mod worktree_render;
 mod worktree_shortcut;
 mod worktree_source;
+#[cfg(test)]
+pub(crate) use worktree_source::Note;
 
 #[cfg(test)]
 mod announcement_tests;
@@ -69,6 +74,7 @@ pub(crate) use state::Cover;
 pub(crate) use {
     colors::{accent, danger, online, teleported, tint},
     page::{Page, WorkspaceAction},
+    pr::snapshot_workspace_input,
     state::{MenuState, Removal},
     version_mismatch::Notice as VersionNotice,
     workspace::{KeptDone, remove_kept_checkout_on},

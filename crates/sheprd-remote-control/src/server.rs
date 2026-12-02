@@ -143,6 +143,7 @@ pub async fn run(options: Options) -> Result<()> {
         &options.state_dir,
     )?;
     let (pull_requests, _) = watch::channel(Arc::new(Default::default()));
+    let (browser_tabs, _) = watch::channel(Arc::new(Default::default()));
     let load = crate::load::start();
     // Kept even with no relay set, for ones another computer shares later.
     // Only a computer told to listen on relays fails without its keys.
@@ -157,6 +158,13 @@ pub async fn run(options: Options) -> Result<()> {
     // A second daemon on this state directory stops here, before it
     // changes anything the running one keeps.
     let keys = auth.ssh_access().ok().map(|access| &access.keys);
+    let sharing = match crate::sharing::service::Service::open(&options.state_dir.join("sharing")) {
+        Ok(service) => Some(Arc::new(service)),
+        Err(error) => {
+            tracing::warn!(%error, "Could not open the session sharing store");
+            None
+        }
+    };
     let fleet =
         crate::fleet::Fleet::for_daemon(&options.state_dir, web::now_ms(), keys)?.map(Arc::new);
     let state = Arc::new(State {
@@ -188,12 +196,14 @@ pub async fn run(options: Options) -> Result<()> {
         previews: Default::default(),
         privacy: options.privacy,
         pull_requests,
+        browser_tabs,
         push,
         launches: Default::default(),
         pushes: Default::default(),
         relay,
         reports: Mutex::new(web::report_limit()),
         seen: Mutex::new(seen),
+        sharing,
         shortcuts: web::Shortcuts::load(crate::app::shortcuts::file(&options.state_dir)),
         tags: web::Tags::load(crate::app::tags::file(&options.state_dir)),
         typed: web::Typed::default(),
@@ -271,6 +281,9 @@ pub async fn run(options: Options) -> Result<()> {
         })
         .into_future();
     until_stopped(serve, stopped, SHUTDOWN_GRACE).await?;
+    if let Some(sharing) = &state.sharing {
+        sharing.shutdown_routes();
+    }
     crate::control::release(&options.state_dir);
     Ok(())
 }
@@ -380,6 +393,10 @@ fn sweep(state: &State, now_ms: u64, idle_ms: Option<u64>) {
     // Pictures expire on their own schedule, whether or not another
     // upload comes to sweep them.
     state.uploads.prune(now_ms);
+    let dir = state.auth().state_dir().to_owned();
+    if let Err(error) = crate::app::shared_files::prune(&dir) {
+        tracing::warn!(%error, "Could not prune shared phone files");
+    }
     if let Some(idle_ms) = idle_ms {
         let _ = state.auth().expire_idle(now_ms, idle_ms);
     }

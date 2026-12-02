@@ -58,10 +58,18 @@ impl SheprdWindow {
             {
                 folders.push(folder);
             }
+            // Herdr 1 workspaces the daemon reports no worktree for, such as
+            // one made in a repository with `herdr workspace create`, are
+            // grouped by what Git says of their folders.
+            let unreported = self.unreported_herdr_1_folders(index);
+            folders.extend(unreported.iter().cloned());
+            folders.sort();
+            folders.dedup();
             checkouts_changed = self
                 .core_terminals
                 .checkouts
                 .poll(folders, std::time::Instant::now());
+            checkouts_changed |= self.keep_herdr_1_folder_checkouts(index, &unreported);
             let session = cx
                 .try_global::<Store>()
                 .map(|store| self.core_session_of(Some(index), store, &scope, cx))
@@ -82,14 +90,17 @@ impl SheprdWindow {
             let host = super::Host::of(&scope);
             // A first shell that failed leaves no workspace behind, so it is
             // tried again, once that host's core may be dialled again.
+            let tmux = self.config.terminal_backend == crate::config::TerminalBackend::Tmux;
             let missing = self.live_at(index).herdr_1_unavailable()
-                && !self.core_terminals.lacks_core(&host)
-                && !self
-                    .core_terminals
-                    .hub_of(&host)
-                    .is_some_and(super::Hub::cooling);
+                && (tmux
+                    || !self.core_terminals.lacks_core(&host)
+                        && !self
+                            .core_terminals
+                            .hub_of(&host)
+                            .is_some_and(super::Hub::cooling));
             if self.keep_default_workspace(missing, &scope, cx) {
                 let purpose = super::Purpose::Tab {
+                    focus: true,
                     group: None,
                     scope,
                     workspace: super::WORKSPACE.to_owned(),
@@ -135,6 +146,7 @@ impl SheprdWindow {
                 built.push((scope, Arc::new(session)));
             }
         }
+        self.keep_core_workspace_names(&built, cx);
         let unchanged = self.core_terminals.sessions == built;
         if !unchanged {
             let recency = &mut self.core_terminals.recency;
@@ -150,6 +162,52 @@ impl SheprdWindow {
             self.core_terminals.sessions = built;
         }
         !unchanged || checkouts_changed
+    }
+
+    /// The folders of this computer's Herdr 1 workspaces at `index` that the
+    /// daemon reports no worktree for.
+    fn unreported_herdr_1_folders(&self, index: usize) -> Vec<String> {
+        let live = self.live_at(index);
+        let Some(snapshot) = live.snapshot.as_deref() else {
+            return Vec::new();
+        };
+        let mut folders: Vec<String> = crate::session_model::unreported_folders(snapshot)
+            .map(str::to_owned)
+            .collect();
+        folders.sort();
+        folders.dedup();
+        folders
+    }
+
+    /// Hands Git's answers for `folders` to the Herdr 1 session at `index`,
+    /// replacing them only when they changed so its session is not rebuilt
+    /// on every tick. Whether they changed.
+    fn keep_herdr_1_folder_checkouts(&mut self, index: usize, folders: &[String]) -> bool {
+        let found: std::collections::HashMap<String, Worktree> = folders
+            .iter()
+            .filter_map(|cwd| {
+                let checkout = self.core_terminals.checkouts.get(cwd)?;
+                Some((
+                    cwd.clone(),
+                    Worktree {
+                        key: checkout.key.clone(),
+                        label: checkout.label.clone(),
+                        linked: checkout.linked,
+                    },
+                ))
+            })
+            .collect();
+        // The endpoint's state is the one each poll carries forward; the
+        // window's copy of the selected one follows it.
+        if *self.endpoints[index].live.folder_checkouts == found {
+            return false;
+        }
+        let found = Arc::new(found);
+        if index == self.selected_endpoint {
+            self.live.folder_checkouts = found.clone();
+        }
+        self.endpoints[index].live.folder_checkouts = found;
+        true
     }
 
     /// The saved hosts whose workspaces the app keeps for their herdr-core,
@@ -169,7 +227,7 @@ impl SheprdWindow {
             .collect()
     }
 
-    pub(super) fn live_at(&self, index: usize) -> &crate::state::LiveState {
+    pub(crate) fn live_at(&self, index: usize) -> &crate::state::LiveState {
         if index == self.selected_endpoint {
             &self.live
         } else {
@@ -383,7 +441,7 @@ impl SheprdWindow {
             .collect();
         Some(crate::sidebar::CoreAgents {
             index,
-            answers: self.core_terminals.backend_of(&host).is_some(),
+            answers: self.core_terminals.answers(&host),
             agents,
             recency: self.core_terminals.recency.get(&scope),
         })
@@ -399,10 +457,7 @@ impl SheprdWindow {
         };
         let scope = scope(&self.endpoints[index]);
         let core = self.core_terminals.session_of(&scope).cloned();
-        let core_answers = self
-            .core_terminals
-            .backend_of(&super::Host::of(&scope))
-            .is_some();
+        let core_answers = self.core_terminals.answers(&super::Host::of(&scope));
         Sessions {
             core,
             core_answers,

@@ -321,7 +321,7 @@ pub(crate) fn run() -> std::process::ExitCode {
         return exit;
     }
     // A build with the `moonframe` feature opens the Luau window on a plain
-    // launch, unless the user chose the classic one; everything else stays
+    // launch, when the user chose Moonframe; everything else stays
     // the app's own.
     #[cfg(feature = "moonframe")]
     if crate::luau_window::wanted(&args, crate::luau_window::chosen) {
@@ -503,7 +503,10 @@ pub(crate) fn run() -> std::process::ExitCode {
             .detach();
             // Native test modes and CLI invocations never start an updater worker.
             let updater = if mode == LaunchMode::Normal {
-                updater::Updater::start(cx.global::<InitialAppearance>().config.updates.channel)
+                let updates = cx.global::<InitialAppearance>().config.updates;
+                let mut updater = updater::Updater::start(updates.channel);
+                updater.set_auto_update(updates.auto_update);
+                updater
             } else {
                 updater::Updater::default()
             };

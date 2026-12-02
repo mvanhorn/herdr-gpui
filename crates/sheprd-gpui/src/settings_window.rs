@@ -23,15 +23,18 @@ pub(crate) use pages::machines::{
 };
 pub(crate) use pages::remote_control::{offer_linked_relay, open as open_remote};
 pub(crate) use pages::text_shortcuts::open as open_text_shortcuts;
+pub(crate) use pages::voice::open as open_voice;
 #[cfg(all(feature = "integration-test", target_os = "macos"))]
 mod native;
 mod persistence;
+mod preview;
 mod remote_history;
 mod scrollbar;
 mod search;
+mod search_controls;
 mod section;
 use crate::window::main_window::MainWindow;
-use section::{Group, Section};
+use section::{Pane, Section};
 mod sidebar;
 #[cfg(test)]
 use persistence::SizeIo;
@@ -170,9 +173,13 @@ struct SettingsWindow {
     shared: Option<herdr_settings::Settings>,
     source: WeakEntity<SheprdWindow>,
     section: Section,
+    /// Visited sections for the toolbar's Back and Forward buttons.
+    nav_back: Vec<Section>,
+    nav_forward: Vec<Section>,
     /// Catalog indices matching the query in `nav_search`; the body shows
-    /// them in place of `section` while it is `Some`.
+    /// them in place of `section` while it is `Some` or a scope filter is active.
     search_results: Option<Vec<usize>>,
+    search_filter: search::Filter,
     nav_search: Entity<crate::search_input::SearchInput>,
     themes: themes::ThemeBrowser,
     controls: controls::Controls,
@@ -184,6 +191,7 @@ struct SettingsWindow {
     machines: pages::machines::MachinesPage,
     remote: pages::remote_control::RemoteSettings,
     fleet: pages::fleet::FleetPage,
+    voice: pages::voice::VoicePage,
     text_shortcuts: pages::text_shortcuts::TextShortcutsPage,
     /// The open override dropdown, if any; its list renders inside its button.
     dropdown: Option<ui::Dropdown>,
@@ -192,7 +200,7 @@ struct SettingsWindow {
     /// A slider being dragged, or released and saving, that writes only on
     /// release.
     number_preview: Option<inputs::NumberPreview>,
-    /// The host colour being typed as hex, if any.
+    /// The colour being typed as hex, if any.
     hex_edit: Option<sidebar::HexEdit>,
     #[cfg(windows)]
     launch_at_login: launch_at_login::LaunchAtLogin,
@@ -342,8 +350,11 @@ impl SettingsWindow {
             theme,
             shared,
             source,
-            section: Section::Theme,
+            section: Section::General,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
             search_results: None,
+            search_filter: search::Filter::All,
             _search: search_changed,
             nav_search,
             themes: themes::ThemeBrowser::new(cx),
@@ -356,6 +367,7 @@ impl SettingsWindow {
             machines: Default::default(),
             remote: Default::default(),
             fleet: Default::default(),
+            voice: pages::voice::VoicePage::new(cx),
             text_shortcuts: Default::default(),
             dropdown: None,
             number_edit: None,
@@ -473,7 +485,10 @@ impl SettingsWindow {
         self.cloud_source_changed(&source, cx);
         #[cfg(not(feature = "cloud"))]
         let _ = source;
-        if matches!(self.section, Section::Integrations | Section::Plugins) {
+        if matches!(
+            self.section,
+            Section::Integrations | Section::Plugins | Section::Fleet
+        ) {
             cx.notify();
         }
         if matches!(self.section, Section::General | Section::Tabs) {
@@ -660,6 +675,9 @@ impl SettingsWindow {
         if self.sidebar_queued && self.closing.is_none() && !self.busy() {
             self.save_sidebar_draft(cx);
         }
+        if self.remote.pins_pending && self.closing.is_none() && !self.busy() {
+            self.follow_public_pins(cx);
+        }
         if !self.busy() && !self.theme_dirty() && self.closing.is_some() {
             if self.layout_intent.is_some() {
                 self.save_layout_draft(cx);
@@ -701,12 +719,61 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let previous = self.section;
+        if self.switch_section(section, window, cx) && previous != section {
+            self.nav_back.push(previous);
+            self.nav_forward.clear();
+        }
+    }
+
+    pub(super) fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let from_history = self.nav_back.last().copied();
+        let target = if let Some(prev) = from_history {
+            prev
+        } else if !self.section.is_pane_root() {
+            self.section.pane().root()
+        } else {
+            return;
+        };
+        let previous = self.section;
+        if self.switch_section(target, window, cx) {
+            if from_history.is_some() {
+                self.nav_back.pop();
+            }
+            if previous != target {
+                self.nav_forward.push(previous);
+            }
+        }
+    }
+
+    pub(super) fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&next) = self.nav_forward.last() else {
+            return;
+        };
+        let previous = self.section;
+        if self.switch_section(next, window, cx) {
+            self.nav_forward.pop();
+            if previous != next {
+                self.nav_back.push(previous);
+            }
+        }
+    }
+
+    fn switch_section(
+        &mut self,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.hover_theme(None, cx);
         self.drop_number_preview(cx);
         if !self.finish_number_edit(true, cx) {
             self.finish_number_edit(false, cx);
         }
         if !self.finish_hex_edit(true, cx) {
+            if self.busy() {
+                return false;
+            }
             self.finish_hex_edit(false, cx);
         }
         if !self.finish_code_edit(true, cx) {
@@ -715,6 +782,9 @@ impl SettingsWindow {
         self.dropdown = None;
         self.dismiss_control_font_picker(window, cx);
         self.clear_search(cx);
+        if self.section == Section::Voice {
+            self.dismiss_voice_sheet(cx);
+        }
         self.section = section;
         // A page opened from search or elsewhere shows in a short list too.
         self.navigation_scroll.scroll_to_item(section.nav_item());
@@ -722,12 +792,15 @@ impl SettingsWindow {
             self.open_code_page(window, cx);
             self.open_px0_settings(cx);
         }
-        if section == Section::General {
+        if section == Section::Chat {
             self.open_chat_env_settings(cx);
         }
         #[cfg(target_os = "macos")]
         if section == Section::Machines {
             self.open_machines(cx);
+        }
+        if section == Section::Voice {
+            self.open_voice(cx);
         }
         if section == Section::TextShortcuts {
             self.open_text_shortcuts_page(cx);
@@ -757,6 +830,7 @@ impl SettingsWindow {
             self.open_cloud_devices(cx);
         }
         cx.notify();
+        true
     }
 }
 
@@ -772,15 +846,16 @@ impl Render for SettingsWindow {
         {
             self._guidance = Some(cx.observe(guide, |_, _, cx| cx.notify()));
         }
-        let searching = self.search_results.clone();
-        let heading = if searching.is_some() {
+        let searching = self.showing_search();
+        let heading = if searching {
             fl!("settings-results")
         } else {
             self.section.label()
         };
-        let content = match &searching {
-            Some(_) => self.render_search_results(cx),
-            None => match self.section {
+        let content = if searching {
+            self.render_search_results(cx)
+        } else {
+            match self.section {
                 Section::Theme => self.render_theme(window, cx),
                 Section::Integrations => self.render_integration_controls(cx),
                 Section::Plugins => self.render_plugin_controls(cx),
@@ -792,8 +867,23 @@ impl Render for SettingsWindow {
                 #[cfg(feature = "cloud")]
                 Section::CloudDevices => self.render_cloud_devices(cx),
                 _ => self.render_controls(window, cx),
-            },
+            }
         };
+        let body_toolbar = self.body_toolbar(cx);
+        let hero = (!searching).then(|| {
+            let title = if self.section.is_pane_root() {
+                self.section.pane().label()
+            } else {
+                self.section.label()
+            };
+            ui::hero(
+                &self.theme,
+                self.section.icon(),
+                self.section.squircle_color(),
+                title,
+                self.section.lead(),
+            )
+        });
         self.viewport_width = f32::from(window.viewport_size().width);
         let navigation = self.navigation(cx);
         let font_picker = self.render_control_font_picker(window, cx);
@@ -846,40 +936,33 @@ impl Render for SettingsWindow {
             )
             .child(
                 div().flex_1().min_h_0().row().child(navigation).child(
-                    self.scroll_area(
-                        scrollbar::Pane::Body,
-                        div()
-                            .id("settings-body")
-                            .debug_selector(|| "settings-body".into())
-                            .role(Role::TabPanel)
-                            .aria_label(heading.clone())
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.body_scroll)
-                            .p(px(28.))
-                            .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(body_toolbar)
+                        .child(
+                            self.scroll_area(
+                                scrollbar::Pane::Body,
                                 div()
-                                    .text_size(px(18.))
-                                    .line_height(px(26.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(heading),
-                            )
-                            .child(div().mb(px(16.)).when_some(
-                                self.section.lead().filter(|_| searching.is_none()),
-                                |header, lead| {
-                                    header.mt(px(2.)).child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(theme.subtext()))
-                                            .child(lead),
-                                    )
-                                },
-                            ))
-                            .child(content),
-                        cx,
-                    ),
+                                    .id("settings-body")
+                                    .debug_selector(|| "settings-body".into())
+                                    .role(Role::TabPanel)
+                                    .aria_label(heading.clone())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.body_scroll)
+                                    .px(px(24.))
+                                    .py(px(18.))
+                                    .children(hero)
+                                    .child(content),
+                                cx,
+                            ),
+                        ),
                 ),
             )
             .child(self.footer(cx))
@@ -890,6 +973,7 @@ impl Render for SettingsWindow {
                 .as_ref()
                 .and_then(|guide| crate::agent_guidance::banner(guide, &self.theme, window, cx)),
         );
+        let root = root.children(self.voice_sheet(window, cx));
         let border = self.theme.active;
         crate::titlebar::frame(window, border, root)
     }

@@ -250,6 +250,7 @@ pub(super) async fn claim_status(
         PairingState::Approved { device } => {
             let mut approved = json!({
                 "state": "approved",
+                "voice_exchange": true,
                 "device": device.0,
                 "origins": state.origins(),
                 "fingerprint": state.fingerprint,
@@ -373,14 +374,17 @@ pub(super) async fn command(
     Json(command): Json<Command>,
 ) -> Result<Json<Value>, ApiError> {
     // A phone names only pictures it uploaded, never a path here, and the
-    // connection says where it typed, whatever the phone claims.
+    // connection says where it typed, whatever the phone claims. Only
+    // whether the person spoke comes from the phone.
     let command = match command {
         Command::Prompt {
-            text, attachments, ..
+            text,
+            attachments,
+            origin: claimed,
         } => Command::Prompt {
             text,
             attachments: state.uploads.resolve(&attachments, now_ms())?,
-            origin: Some(TypedFrom::authenticated(origin, &device.0)),
+            origin: Some(TypedFrom::prompt(origin, claimed.as_ref(), &device.0)),
         },
         command => command,
     };
@@ -397,6 +401,21 @@ pub(super) async fn upload(
     bytes: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     state.hub.chat(&pane).ok_or(ApiError::NotFound)?;
+    let id = crate::auth::random_id()?;
+    let stored = state.clone();
+    let id = tokio::task::spawn_blocking(move || stored.uploads.store(id, &bytes, now_ms()))
+        .await
+        .map_err(|_| ApiError::Invalid("the upload was interrupted"))??;
+    Ok(Json(json!({ "id": id })))
+}
+
+/// A picture of the phone's window, which an agent asked for with `sheprd
+/// phone snapshot`; the phone's answer to that drive names it by this id.
+pub(super) async fn snapshot(
+    State(state): State<Shared>,
+    _device: Device,
+    bytes: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
     let id = crate::auth::random_id()?;
     let stored = state.clone();
     let id = tokio::task::spawn_blocking(move || stored.uploads.store(id, &bytes, now_ms()))
@@ -423,6 +442,9 @@ pub(super) async fn create_workspace(
     state
         .hub
         .create_workspace(crate::hub::NewWorkspace {
+            base: None,
+            checkout: None,
+            shell: false,
             agent,
             branch: branch.as_deref(),
             cwd: &request.cwd,
@@ -582,4 +604,55 @@ pub(super) async fn unsubscribe_push(
     })
     .await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct VoiceExchange {
+    claim: String,
+    #[serde(flatten)]
+    offer: crate::control::voice::Offer,
+}
+
+/// The approved claim alone is public polling information. A fresh, matching
+/// device session proves possession of the device key before any secret moves.
+pub(super) async fn pair_voice(
+    State(state): State<Shared>,
+    Device(device): Device,
+    headers: HeaderMap,
+    Json(request): Json<VoiceExchange>,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    if headers.contains_key(header::ORIGIN) || request.claim.len() > 128 {
+        return Err(ApiError::Unauthorized);
+    }
+    let now = now_ms();
+    {
+        let mut auth = state.auth();
+        let approved = auth.claim_status(&ClaimId(request.claim), now)?;
+        if !matches!(approved, PairingState::Approved { device: paired } if paired == device)
+            || !auth.devices().get(&device).is_some_and(|record| {
+                record.via.is_none()
+                    && record.app.is_none()
+                    && record.ssh.is_none()
+                    && now.saturating_sub(record.created_ms) < 120_000
+            })
+        {
+            return Err(ApiError::Unauthorized);
+        }
+    }
+    if !request.offer.valid() {
+        return Err(ApiError::Invalid("invalid voice account"));
+    }
+    let mut pending = state.changes.ask_voice(request.offer)?;
+    let answer = tokio::time::timeout(Duration::from_secs(15), pending.answer())
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .ok_or(ApiError::Invalid(
+            "The desktop could not access its voice account.",
+        ))?;
+    if state.auth().devices().get(&device).is_none() {
+        return Err(ApiError::Unauthorized);
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(answer)))
 }

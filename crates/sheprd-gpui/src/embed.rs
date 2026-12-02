@@ -139,7 +139,7 @@ fn forward_menu_actions(
     };
     use crate::{
         CheckForUpdates, Minimize, PlaySound, RunCommand, ShowHerdrNotDetected, ShowUpdatePreview,
-        ZoomWindow,
+        UpdateAllSheprd, ZoomWindow,
     };
     // keep-sorted start
     forward::<CheckForUpdates>(view.clone(), handle, cx);
@@ -156,6 +156,7 @@ fn forward_menu_actions(
     forward::<ShowUpdateDownloadPreview>(view.clone(), handle, cx);
     forward::<ShowUpdateHomebrewPreview>(view.clone(), handle, cx);
     forward::<ShowUpdatePreview>(view.clone(), handle, cx);
+    forward::<UpdateAllSheprd>(view.clone(), handle, cx);
     forward::<ZoomWindow>(view, handle, cx);
     // keep-sorted end
 }
@@ -181,7 +182,10 @@ impl Host {
         // as the app's first window does.
         let updater = startup.map(|startup| {
             install(startup, cx);
-            crate::updater::Updater::start(cx.global::<InitialAppearance>().config.updates.channel)
+            let updates = cx.global::<InitialAppearance>().config.updates;
+            let mut updater = crate::updater::Updater::start(updates.channel);
+            updater.set_auto_update(updates.auto_update);
+            updater
         });
         let sound = shared_sound(cx);
         let window = cx.new(|cx| {
@@ -206,6 +210,18 @@ impl Host {
     /// The terminals, tabs and pages: everything the regions leave.
     pub fn main(&self) -> AnyView {
         self.window.clone().into()
+    }
+
+    /// Stock layouts place the standalone title bar over the whole window.
+    #[cfg(feature = "moonframe")]
+    pub(crate) fn layout_main(&self, split_header: bool, cx: &mut App) -> AnyView {
+        self.window.update(cx, |view, cx| {
+            if view.hosted_full_header.is_some() != split_header {
+                view.hosted_full_header = split_header.then_some(false);
+                cx.notify();
+            }
+        });
+        self.main()
     }
 
     /// What holds the keyboard for the terminals and pages.

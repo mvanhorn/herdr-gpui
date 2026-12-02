@@ -1,6 +1,7 @@
 //! Shared SSH connections for one-shot commands. Each saved host gets at most
-//! one master per [`Lane`], started on first use and private to this process,
-//! so a burst of reads opens channels on one login instead of a login each.
+//! one master per [`Lane`] (two for streams), started on first use and
+//! private to this process, so a burst of reads opens channels on one login
+//! instead of a login each.
 //! Hosts that rate-limit new SSH connections (a firewall's `limit` rule,
 //! sshd's `MaxStartups`) then see one or two logins rather than a dozen.
 //!
@@ -19,9 +20,7 @@
 //!
 //! Windows OpenSSH cannot share connections, so there every command connects
 //! directly.
-#[cfg(unix)]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Which of a host's masters a command shares. Large transfers get their own
 /// connection so their data never queues ahead of a small read in one TCP
@@ -32,6 +31,10 @@ pub enum Lane {
     Quick,
     /// Commands that move real data, such as uploads and installs.
     Bulk,
+    /// Long-lived interactive streams, such as a chat's connection. They
+    /// hold a channel for as long as they stay open, so they get a master
+    /// of their own rather than taking the quick lane's for hours.
+    Stream,
 }
 
 #[cfg(unix)]
@@ -41,16 +44,38 @@ impl Lane {
     /// directly instead of waiting.
     fn channels(self) -> usize {
         match self {
-            Self::Quick => 8,
+            Self::Quick | Self::Stream => 8,
             Self::Bulk => 2,
+        }
+    }
+
+    /// Masters one host may have open at once on this lane. A window keeps
+    /// up to 16 chats attached, two masters' worth; reads and transfers
+    /// need only one. Through a relay each master is a session its dial key
+    /// is held to a few of, beside the terminal bridge's.
+    fn masters(self) -> usize {
+        match self {
+            Self::Quick | Self::Bulk => 1,
+            Self::Stream => 2,
         }
     }
 }
 
 /// How long the first command waits for a host's master before connecting
-/// directly. SSH gives up connecting after `ConnectTimeout` (10 s).
+/// directly. SSH gives up connecting after `ConnectTimeout` (10 s, or
+/// `relay_host::CONNECT_TIMEOUT` for a relay machine).
 #[cfg(unix)]
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long [`crate::ssh::shared_script_command`] waits for a relay host's
+/// shared master before giving up: matches [`READY_TIMEOUT`] so callers do
+/// not fall back while a relay handshake is still in progress.
+pub(crate) const RELAY_SHARED_WAIT: Duration = Duration::from_secs(20);
+/// Maximum concurrent `Lane::Stream` channels on a relay host's single
+/// 8-channel shared master across the entire process. Leaving 2 channels
+/// reserved ensures `Quick` and `Bulk` commands are never starved even when
+/// multiple windows attach direct chats.
+#[cfg(unix)]
+const RELAY_STREAM_CHANNELS: usize = 6;
 /// After a master fails to start, the host's commands connect directly for
 /// this long before another master is tried. Each further failure in a row
 /// doubles it up to `MAX_BACKOFF`, so a host that always refuses one (say,
@@ -60,6 +85,14 @@ const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const BACKOFF: Duration = Duration::from_secs(60);
 #[cfg(unix)]
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
+/// Shorter master-start backoff for relay hosts: they always authenticate with
+/// Sheprd's own key (never an interactive password), and chats on a relay host
+/// cannot fall back to direct logins, so a multi-minute penalty would leave
+/// agent chats unattached after a brief relay blip.
+#[cfg(unix)]
+const RELAY_BACKOFF: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const MAX_RELAY_BACKOFF: Duration = Duration::from_secs(60);
 /// A master with no channels open for this long is stopped.
 #[cfg(unix)]
 const IDLE: Duration = Duration::from_secs(300);
@@ -85,6 +118,19 @@ pub(crate) fn command(
     (super::command(target, remote_command), None)
 }
 
+/// Whether `target`'s `lane` commands ride a master of the user's own
+/// rather than one of this process's: connecting directly then opens no
+/// new login.
+pub(crate) fn rides_user_master(target: &str, lane: Lane) -> bool {
+    #[cfg(unix)]
+    return shared::registry().rides_user_master(target, lane);
+    #[cfg(not(unix))]
+    {
+        let _ = (target, lane);
+        false
+    }
+}
+
 /// A bridge to `session` on `target` is connecting. When it connected before
 /// in this process, this is a reconnect, and the network path may have
 /// changed (the user's config can pick a LAN or a VPN address), so the host's
@@ -92,24 +138,92 @@ pub(crate) fn command(
 /// next one starts a new master. A first connect keeps them, so the master a
 /// startup read just opened is not replaced at once.
 pub(crate) fn bridge_connecting(target: &str, session: &str) {
-    #[cfg(unix)]
-    shared::registry().bridge_connecting(target, session);
+    // Without masters, every connect may have taken a new path.
     #[cfg(not(unix))]
-    let _ = (target, session);
+    let _ = session;
+    #[cfg(not(unix))]
+    let reconnect = true;
+    #[cfg(unix)]
+    let reconnect = shared::registry().bridge_connecting(target, session);
+    if reconnect {
+        next_generation(target);
+    }
+}
+
+/// How many times `target`'s shared connections were given up for new ones,
+/// on a reconnect or a host key change. A long-lived stream opened under an
+/// earlier generation may reach the machine the target used to name, so its
+/// owner opens new work on a fresh one.
+pub(crate) fn generation(target: &str) -> u64 {
+    generations()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(target)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn next_generation(target: &str) {
+    let mut generations = generations()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let generation = generations.entry(target.to_owned()).or_default();
+    *generation = generation.wrapping_add(1);
+}
+
+/// Each target's generation; bounded by the saved hosts.
+fn generations() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    static GENERATIONS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    > = std::sync::OnceLock::new();
+    GENERATIONS.get_or_init(Default::default)
+}
+
+/// A bridge to `target` connected, proving SSH works now. Clears any start
+/// backoff on its lanes so commands and chats do not wait out an earlier
+/// outage once the host is reachable again.
+pub(crate) fn bridge_connected(target: &str) {
+    #[cfg(unix)]
+    shared::registry().bridge_connected(target);
+    #[cfg(not(unix))]
+    let _ = target;
+}
+
+/// Pre-warms `target`'s shared master in the background so commands and chats
+/// arriving right after connect find an authenticated socket ready.
+pub(crate) fn warm(target: &str) {
+    #[cfg(unix)]
+    shared::registry().warm(target);
+    #[cfg(not(unix))]
+    let _ = target;
 }
 
 /// Whether `target`'s host key is checked has changed, so its masters, opened
 /// under the old choice, take no new channels; the next command starts a
 /// master that follows the new one.
 pub(crate) fn host_keys_changed(target: &str) {
+    next_generation(target);
     #[cfg(unix)]
-    shared::registry().retire(target);
+    {
+        shared::registry().retire(target);
+        shared::registry().bridge_connected(target);
+    }
     #[cfg(not(unix))]
     let _ = target;
 }
 
+/// A forward lease on `target`'s shared master, starting one if none is up.
 #[cfg(unix)]
-pub(crate) use shared::Channel;
+pub(crate) fn open_forward(
+    target: &str,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Option<ForwardLease> {
+    shared::registry().open_forward(target, deadline, cancelled)
+}
+
+#[cfg(unix)]
+pub(crate) use shared::{Channel, ForwardLease};
 
 /// No master exists on this platform, so no channel is ever handed out.
 #[cfg(not(unix))]

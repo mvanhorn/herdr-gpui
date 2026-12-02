@@ -315,7 +315,7 @@ impl SheprdWindow {
         };
         let work = cx
             .background_executor()
-            .spawn(async move { saved::restore(&open_cache(&path)?, &key) });
+            .spawn(async move { saved::restore(&open_cache_read_only(&path)?, &key) });
         self.security.restoring = Some(cx.spawn(async move |this, cx| {
             let restored = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -361,7 +361,7 @@ impl SheprdWindow {
             return;
         };
         let endpoint = self.endpoints[self.selected_endpoint].id.clone();
-        let opened = self.open_workspace_page(&endpoint, &workspace, url, window, cx);
+        let opened = self.open_workspace_page(&endpoint, &workspace, url, true, window, cx);
         // The system browser leaves the section shown; a tab is behind it.
         if opened == crate::browser::PageOpened::Tab {
             self.activity.pick(ActivityPanel::Workspaces);
@@ -370,6 +370,13 @@ impl SheprdWindow {
         }
         cx.notify();
     }
+}
+
+fn open_cache_read_only(path: &std::path::Path) -> Option<crate::cache::Cache> {
+    crate::cache::Cache::open_read_only(path)
+        .inspect_err(|error| tracing::debug!(%error, "Cannot read the cache"))
+        .ok()
+        .flatten()
 }
 
 fn open_cache(path: &std::path::Path) -> Option<crate::cache::Cache> {

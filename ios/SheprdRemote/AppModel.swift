@@ -16,14 +16,20 @@ enum Route: Codable, Hashable {
     case chat(PaneKey, title: String)
     case term(PaneKey, title: String)
     case workspace(WorkspaceKey)
+    /// Every worktree of a workspace's repository (`WorktreesScreen`).
+    case worktrees(WorkspaceKey)
     case changes(WorkspaceKey)
+    /// A browser tab the computer serves (`ServedBrowserScreen`).
+    case browser(BrowserKey, title: String)
 
     /// Whether this opens the same tab as `other`, whatever either's title:
     /// a renamed chat, or a tab opened before its name arrived, is still it.
     func opensSameTab(as other: Route) -> Bool {
         switch (self, other) {
         case let (.chat(one, _), .chat(two, _)), let (.term(one, _), .term(two, _)): one == two
-        case let (.workspace(one), .workspace(two)), let (.changes(one), .changes(two)): one == two
+        case let (.workspace(one), .workspace(two)), let (.worktrees(one), .worktrees(two)),
+             let (.changes(one), .changes(two)): one == two
+        case let (.browser(one, _), .browser(two, _)): one == two
         default: false
         }
     }
@@ -50,7 +56,7 @@ final class AppModel {
     /// and those typed in Settings. Kept on this phone across launches.
     private(set) var savedRelays = AppModel.loadRelays() {
         didSet {
-            fleet.savedRelays = savedRelays.forEveryComputer
+            fleet.savedRelays = savedRelays.dialing
             if let data = try? JSONEncoder().encode(savedRelays) {
                 UserDefaults.standard.set(data, forKey: Self.relaysKey)
             }
@@ -90,6 +96,9 @@ final class AppModel {
     var creating: Creating?
     /// A spoken command under way, shown as a sheet over every tab.
     var voice: VoiceSession?
+    /// A pull request a notification's Open PR asked for, shown as a
+    /// sheet over every tab (`openPullRequest`).
+    var pendingPullRequest: PullRequestRoute?
     /// A command asked for while the app was locked; the unlock runs it.
     struct PendingTalk { var words: String? }
     @ObservationIgnored var pendingTalk: PendingTalk?
@@ -291,11 +300,14 @@ final class AppModel {
         let named = computers.compactMap(\.relay).flatMap(\.relays)
         // Which old relays were typed is decided only against the paired
         // computers: read wrong, every relay would look typed.
-        if loaded { relays.settle(named: Set(named)) }
+        if loaded {
+            relays.settle(named: Set(named))
+            relays.keepRemoved(named: Set(named))
+        }
         relays.learn(named)
         keep(relays)
         // Unchanged, the property's observer did not run.
-        fleet.savedRelays = savedRelays.forEveryComputer
+        fleet.savedRelays = savedRelays.dialing
         presence.onAddresses = { [weak self] fingerprint, origins in self?.update(fingerprint, origins: origins) }
         fleet.onRelay = { [weak self] device, record in self?.setRelay(device, record) }
         // Back in range after iOS relaunched the app: tokens may be stale.
@@ -464,14 +476,15 @@ final class AppModel {
         return added
     }
 
-    /// Forgets a relay no paired computer names any more. One a computer
-    /// names stays for it, and is only no longer tried for the others.
+    /// Forgets a relay. One a paired computer names is remembered as
+    /// removed, so it is neither learned again nor dialed for that
+    /// computer until the user types it back.
     func removeRelay(_ relay: RelayEndpoint) {
         var relays = savedRelays
         if computers(naming: relay).isEmpty {
             relays.remove(relay)
         } else {
-            relays.unshare(relay)
+            relays.drop(relay)
         }
         keep(relays)
     }
@@ -518,8 +531,10 @@ final class AppModel {
         }
     }
 
-    /// Opens a Live Activity's or notification's link in the app.
-    func open(_ url: URL) {
+    /// Opens a Live Activity's or notification's link in the app. When a
+    /// question notification carried the full `question`, seeds it on the
+    /// chat so the sheet shows at once before the computer answers.
+    func open(_ url: URL, question: Permission? = nil) {
         guard let link = ChatLink(url: url) else { return }
         // The test activity this phone started on itself opens no chat.
         guard link.computerId != SelfTestPush.sender else { return }
@@ -535,6 +550,7 @@ final class AppModel {
         let terminal = fleet.terminalItems.first { $0.computer.device == computer.device && $0.terminal.panes.contains { $0.pane == link.pane } }
         // Its conversation, when the computer shows the agent's as a chat.
         if !link.terminal, let terminal, terminal.agent?.pane == link.pane, case let .chat(key, title)? = terminal.route {
+            if let question { fleet.seedQuestion(question, for: key) }
             pendingRoute = .chat(key, title: title)
             return
         }
@@ -542,6 +558,7 @@ final class AppModel {
             pendingRoute = .term(key, title: terminal?.terminal.label ?? "Terminal")
             return
         }
+        if let question { fleet.seedQuestion(question, for: key) }
         let title = fleet.chatItems.first { $0.computer.device == computer.device && $0.chat.pane == link.pane }?.chat.title
         pendingRoute = .chat(key, title: title ?? "Chat")
     }
@@ -567,9 +584,7 @@ final class AppModel {
     /// The name to show for `computer`: its own, plus the start of its
     /// fingerprint when another paired computer has the same name.
     func displayName(_ computer: Computer) -> String {
-        let twins = computers.filter { $0.name == computer.name }.count
-        guard twins > 1 else { return computer.name }
-        return "\(computer.name) (\(computer.fingerprint.hex.prefix(8)))"
+        shownComputers.displayName(of: computer)
     }
 
     /// The paired computer that vouched for `computer`, for one paired

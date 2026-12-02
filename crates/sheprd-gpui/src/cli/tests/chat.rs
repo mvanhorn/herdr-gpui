@@ -75,14 +75,16 @@ fn chat_convert_takes_an_optional_pane() {
 
 #[test]
 fn chat_new_names_a_built_in_agent() {
-    assert_eq!(
-        command(&["chat", "new", "claude"]),
-        ControlCommand::Chat(ChatCommand::New {
-            agent: Some(sheprd_chat_protocol::Agent::Claude),
-            pane: None,
-            brief: None,
-        })
-    );
+    for agent in sheprd_chat_protocol::Agent::ALL {
+        assert_eq!(
+            command(&["chat", "new", agent.name()]),
+            ControlCommand::Chat(ChatCommand::New {
+                agent: Some(*agent),
+                pane: None,
+                brief: None,
+            })
+        );
+    }
     assert_eq!(
         command(&["chat", "new", "--pane", "w1:p2", "codex"]),
         ControlCommand::Chat(ChatCommand::New {
@@ -138,4 +140,30 @@ fn chat_favorite_toggles_unless_told() {
     );
     assert!(parse(&["chat", "favorite", "maybe"]).is_err());
     assert!(parse(&["chat", "favorite", "on", "extra"]).is_err());
+}
+
+#[test]
+fn chat_voice_toggles_unless_told() {
+    assert_eq!(
+        command(&["chat", "voice"]),
+        ControlCommand::Chat(ChatCommand::Voice {
+            switch: Switch::Toggle,
+            pane: None
+        })
+    );
+    assert_eq!(
+        command(&["chat", "voice", "on", "--pane", "w1:p2"]),
+        ControlCommand::Chat(ChatCommand::Voice {
+            switch: Switch::On,
+            pane: Some("w1:p2".into())
+        })
+    );
+    assert_eq!(
+        command(&["chat", "voice", "--pane", "core:t7", "off"]),
+        ControlCommand::Chat(ChatCommand::Voice {
+            switch: Switch::Off,
+            pane: Some("core:t7".into())
+        })
+    );
+    assert!(parse(&["chat", "voice", "loud"]).is_err());
 }

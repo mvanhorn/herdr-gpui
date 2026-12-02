@@ -5,6 +5,7 @@ use sheprd_client::protocol::AgentStatus;
 
 mod activity_fixture;
 mod agent_name;
+mod chat_backend;
 mod chat_title;
 mod create;
 mod create_start;
@@ -90,6 +91,7 @@ pub(super) fn offline(dir: &std::path::Path, layout: Layout) -> Shared {
 pub(super) fn permission(id: u64) -> sheprd_chat_protocol::Permission {
     use sheprd_chat_protocol::{PermissionKind, PermissionOption};
     sheprd_chat_protocol::Permission {
+        guest: None,
         call_id: Some("call-1".into()),
         id: PermissionId(id),
         options: vec![

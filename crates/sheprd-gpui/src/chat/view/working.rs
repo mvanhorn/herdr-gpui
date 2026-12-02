@@ -4,7 +4,12 @@
 //! It sits outside the list, so it shows however far the conversation is
 //! scrolled back.
 
-use super::{Hues, layout::Look, rail::short_path};
+use super::{
+    Hues,
+    layout::Look,
+    poll::{Poll, span},
+    rail::short_path,
+};
 use crate::{
     SheprdWindow,
     chat::chats::{ChatInput, ChatPane},
@@ -13,11 +18,18 @@ use crate::{
     notifications::safe_text,
 };
 use gpui::{prelude::*, *};
-use sheprd_chat_protocol::{EntryKind, Status, Tool, ToolKind, ToolStatus, Transcript};
+use sheprd_chat_protocol::{
+    EntryKind, Status, Tool, ToolContent, ToolKind, ToolStatus, Transcript,
+};
 use std::time::Duration;
 
 /// One beat of the dot's pulse.
 const PULSE: Duration = Duration::from_millis(1200);
+
+/// Silence after the last assistant chunk before "Writing…" switches to
+/// "Waiting for background work…" so a turn held open by a background task
+/// does not appear to be actively streaming text for hours.
+pub(super) const QUIET_WRITING_MS: u64 = 30_000;
 
 /// Steps the open list keeps; it says how many more run.
 const MAX_STEPS: usize = 16;
@@ -39,11 +51,18 @@ const LINES: f32 = 6.;
 /// would say it is busy.
 pub(super) const WAITING_ICON: &str = "icons/status-orca-blocked.svg";
 
+/// The mark of a step that waits on something, checking it again and again,
+/// which holds still: it is not thinking, and its clock says it is alive.
+pub(super) const POLLING_ICON: &str = "icons/refresh.svg";
+
 /// The kind of thing the agent is doing, which picks the row's mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
     /// A step runs.
     Running,
+    /// A step waits on something outside, such as CI, checking it again
+    /// and again.
+    Polling,
     Thinking,
     /// It is stopped on the user's answer, though its turn still runs.
     Waiting,
@@ -57,7 +76,7 @@ impl Phase {
     fn color(self, look: &Look<'_>) -> u32 {
         let hues = Hues::of(look.theme);
         match self {
-            Self::Running => hues.blue,
+            Self::Running | Self::Polling => hues.blue,
             Self::Thinking => hues.purple,
             Self::Waiting => hues.yellow,
             Self::Working | Self::Writing => look.theme.primary(),
@@ -78,8 +97,21 @@ pub(super) struct Working {
     /// Whether the steps show in full under the row, which the pane knows.
     pub(super) open: bool,
     pub(super) phase: Phase,
-    /// How long the step `doing` names has run, once it is a second or more.
+    /// How long the step `doing` names has run, once it is a second or more,
+    /// and of how long at most when it waits within a bound.
     pub(super) step: Option<String>,
+    /// How a step that waits checks, while one does.
+    pub(super) wait: Option<Wait>,
+}
+
+/// How a waiting step checks, beside what it waits for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Wait {
+    /// How often it checks, such as "every 1m".
+    pub(super) cadence: Option<String>,
+    /// How far it is through the longest it can wait, in thousandths, when
+    /// its command bounds that and it has not run over.
+    pub(super) progress: Option<u16>,
 }
 
 /// A running step, in full.
@@ -129,20 +161,56 @@ fn since(started_ms: u64, now_ms: u64) -> Option<String> {
 impl Working {
     /// What `transcript` shows the agent doing, or `None` while it is not
     /// on a turn.
+    #[cfg(test)]
     pub(super) fn of(transcript: &Transcript, now_ms: u64) -> Option<Self> {
+        Self::of_at(transcript, now_ms, None)
+    }
+
+    /// What `transcript` shows the agent doing as of `now_ms`, given when the
+    /// turn last received a live update (`last_activity_ms`).
+    pub(super) fn of_at(
+        transcript: &Transcript,
+        now_ms: u64,
+        last_activity_ms: Option<u64>,
+    ) -> Option<Self> {
         if transcript.status != Status::Working {
             return None;
         }
         let running = running_steps(transcript);
-        let (phase, doing) = match (running.first(), transcript.entries.last()) {
-            (Some(tool), _) if tool.kind == ToolKind::Think => (Phase::Thinking, step_doing(tool)),
-            (Some(tool), _) => (Phase::Running, step_doing(tool)),
-            // A log saves whole records, so its last says nothing of now.
-            _ if transcript.read_only => (Phase::Working, fl!("chat-working")),
-            (None, Some(entry)) if matches!(entry.kind, EntryKind::Agent { .. }) => {
-                (Phase::Writing, fl!("chat-working-writing"))
+        let last_non_notice = transcript
+            .entries
+            .iter()
+            .rev()
+            .take_while(|entry| !matches!(entry.kind, EntryKind::User { .. } | EntryKind::Turn(_)))
+            .find(|entry| !matches!(entry.kind, EntryKind::Notice { .. }));
+        let quiet =
+            last_activity_ms.is_some_and(|at| now_ms.saturating_sub(at) >= QUIET_WRITING_MS);
+        let poll = running
+            .first()
+            .filter(|tool| matches!(tool.kind, ToolKind::Execute | ToolKind::Other))
+            .and_then(|tool| Poll::of(command(tool)));
+        let step_ms = running
+            .first()
+            .and_then(|tool| tool.started_ms)
+            .map(|started| now_ms.saturating_sub(started));
+        let (phase, doing) = if let Some(poll) = &poll {
+            (Phase::Polling, poll.text())
+        } else {
+            match (running.first(), last_non_notice) {
+                (Some(tool), _) if tool.kind == ToolKind::Think => {
+                    (Phase::Thinking, step_doing(tool))
+                }
+                (Some(tool), _) => (Phase::Running, step_doing(tool)),
+                // A log saves whole records, so its last says nothing of now.
+                _ if transcript.read_only => (Phase::Working, fl!("chat-working")),
+                (None, Some(entry)) if matches!(entry.kind, EntryKind::Agent { .. }) && quiet => {
+                    (Phase::Working, fl!("chat-working-waiting"))
+                }
+                (None, Some(entry)) if matches!(entry.kind, EntryKind::Agent { .. }) => {
+                    (Phase::Writing, fl!("chat-working-writing"))
+                }
+                _ => (Phase::Thinking, fl!("chat-working-thinking")),
             }
-            _ => (Phase::Thinking, fl!("chat-working-thinking")),
         };
         Some(Self {
             doing,
@@ -156,10 +224,29 @@ impl Working {
                 .saturating_sub(1),
             open: false,
             phase,
-            step: running
-                .first()
-                .and_then(|tool| tool.started_ms)
-                .and_then(|started| since(started, now_ms)),
+            step: step_ms.and_then(|ms| {
+                let limit = poll
+                    .as_ref()
+                    .and_then(|poll| poll.limit_ms)
+                    .filter(|limit| ms <= *limit && ms >= 1000);
+                match limit {
+                    Some(limit) => Some(fl!(
+                        "chat-poll-progress",
+                        elapsed = crate::chat::text::duration(ms),
+                        limit = span(limit)
+                    )),
+                    None => since(0, ms),
+                }
+            }),
+            wait: poll.map(|poll| Wait {
+                cadence: poll.cadence(),
+                progress: poll
+                    .limit_ms
+                    .filter(|limit| *limit > 0)
+                    .zip(step_ms)
+                    .filter(|(limit, ms)| ms <= limit)
+                    .map(|(limit, ms)| (u128::from(ms) * 1000 / u128::from(limit)) as u16),
+            }),
         })
     }
 
@@ -174,6 +261,7 @@ impl Working {
         Self {
             doing,
             phase: Phase::Waiting,
+            wait: None,
             ..self
         }
     }
@@ -263,6 +351,32 @@ fn step_title(title: &str) -> String {
     }
 }
 
+/// The command a step runs, whole when its card keeps it: a bridge titles a
+/// command of many lines by its first, as "`first` (+2 more lines)", and
+/// puts the whole command first in the call's content.
+pub(super) fn command(tool: &Tool) -> &str {
+    let title = tool.title.trim();
+    let first = title.strip_prefix('`').and_then(|inner| {
+        let end = inner.rfind('`')?;
+        let more = inner[end + 1..].trim();
+        (more.starts_with("(+")
+            // i18n: data
+            && (more.ends_with(" more line)") || more.ends_with(" more lines)")))
+        .then(|| &inner[..end])
+    });
+    let Some(first) = first else {
+        return plain(title);
+    };
+    match tool.content.first() {
+        Some(ToolContent::Text { text })
+            if text.lines().next().map(str::trim_end) == Some(first.trim_end()) =>
+        {
+            text
+        }
+        _ => first,
+    }
+}
+
 /// `text` without the code ticks an agent often wraps a command in.
 fn plain(text: &str) -> &str {
     let text = text.trim();
@@ -276,10 +390,14 @@ fn plain(text: &str) -> &str {
 /// works, or a still icon while it waits.
 pub(super) fn sign(phase: Phase, look: &Look<'_>) -> AnyElement {
     let color = phase.color(look);
-    if phase == Phase::Waiting {
+    if matches!(phase, Phase::Waiting | Phase::Polling) {
         return svg()
             .flex_none()
-            .path(WAITING_ICON)
+            .path(if phase == Phase::Waiting {
+                WAITING_ICON
+            } else {
+                POLLING_ICON
+            })
             .size(px((look.text * 0.85).max(11.)))
             .text_color(rgb(color))
             .into_any_element();
@@ -303,6 +421,25 @@ pub(super) fn pulse(color: u32, look: &Look<'_>) -> impl IntoElement {
                 let wave = 1. - (2. * k - 1.).powi(2);
                 dot.opacity(0.3 + 0.7 * wave)
             },
+        )
+}
+
+/// How far a bounded wait is through its longest, as a short bar.
+fn meter(progress: u16, color: u32, look: &Look<'_>) -> Div {
+    let width = 36.;
+    div()
+        .debug_selector(|| "chat-poll-meter".into())
+        .flex_none()
+        .w(px(width))
+        .h(px(3.))
+        .rounded_full()
+        .bg(rgb(look.theme.active))
+        .child(
+            div()
+                .h_full()
+                .rounded_full()
+                .bg(rgb(color))
+                .w(px(width * f32::from(progress.min(1000)) / 1000.)),
         )
 }
 
@@ -342,12 +479,31 @@ pub(super) fn row(working: Option<&Working>, look: &Look<'_>) -> Div {
                         .text_color(rgb(theme.subtext()))
                         .child(fl!("chat-working-doing", doing = working.doing.as_str()))
                 })
+                .children(
+                    working
+                        .wait
+                        .as_ref()
+                        .and_then(|wait| wait.cadence.clone())
+                        .map(|cadence| {
+                            div()
+                                .flex_none()
+                                .text_color(rgb(theme.muted))
+                                .child(format!("\u{b7} {cadence}"))
+                        }),
+                )
                 .children(working.step.clone().map(|step| {
                     div()
                         .flex_none()
                         .text_color(rgb(theme.muted))
                         .child(format!("\u{b7} {step}"))
                 }))
+                .children(
+                    working
+                        .wait
+                        .as_ref()
+                        .and_then(|wait| wait.progress)
+                        .map(|progress| meter(progress, working.phase.color(look), look)),
+                )
                 .when(working.more > 0, |row| {
                     row.child(
                         div()
@@ -390,7 +546,7 @@ impl SheprdWindow {
         }
         let transcript = chat.session.transcript();
         let now_ms = crate::chat::now_ms();
-        let working = Working::of(transcript, now_ms)?;
+        let working = Working::of_at(transcript, now_ms, chat.session.last_activity_ms())?;
         let look = self.chat_look();
         let theme = look.theme;
         let size = (look.text - 1.).max(10.);

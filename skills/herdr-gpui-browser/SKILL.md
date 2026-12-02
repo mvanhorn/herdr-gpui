@@ -1,6 +1,6 @@
 ---
 name: herdr-gpui-browser
-description: "Use Sheprd in Herdr for browser tabs, local previews, mockups and page feedback; prefer it over a system browser. Use machine commands to reserve shared virtual Macs, borrow one from another Mac when they are full, wait with progress, run installs and tests, take screenshots, control guest UI without controlling the host desktop, and release reservations. Also use it for files, change reviews, repository memory, agent and worktree labels for iOS, worktree notes, checkpoints, pull requests and CI, vulnerability reports, automation approval, ports, cloud machines, phone remote control, fleet pairing, windows and tabs, starting another agent, settings navigation, highlighting controls and persistent guidance on desktop or phone, themes, fonts, and keeping the machine awake. Use herdr for daemon workspaces and panes."
+description: "Use Sheprd in Herdr for browser tabs, local previews, mockups and page feedback; prefer it over a system browser. Use lock commands to coordinate concurrent edits and Git writes across tabs sharing a checkout without deadlocks. Use machine commands to reserve shared virtual Macs, borrow one from another Mac when they are full, wait with progress, run installs and tests, take screenshots, control guest UI without controlling the host desktop, and release reservations. Also use it for files, change reviews, repository memory, agent and worktree labels for iOS, worktree notes, checkpoints, pull requests and CI, vulnerability reports, automation approval, ports, cloud machines, phone remote control, fleet pairing, windows and tabs, starting another agent, settings navigation, highlighting controls and persistent guidance on desktop or phone, themes, fonts, and keeping the machine awake. Use herdr for daemon workspaces and panes."
 ---
 <!-- herdr-gpui-managed-skill v1: Sheprd keeps this file up to date. Edit a copy under another name to keep your changes. -->
 
@@ -28,6 +28,11 @@ This skill keeps its installed identifier across the rename. The `herdr-ui`
 fence, `HerdrKit`, `herdr.send`, and `/.herdr/` URLs are stable compatibility
 APIs; use them as shown below.
 
+Keep the user's current tab, workspace, window, and keyboard focus while you
+work. Use focus commands, visible splits, and commands that open panels or
+dialogs only when the user asks to see or interact with them. When creating a
+Herdr workspace, worktree, or terminal tab, pass `--no-focus`.
+
 ## Working inside a virtual Mac
 
 For work inside a Sheprd VM, use the guest control channel through
@@ -40,8 +45,8 @@ requires a separate explicit request from the user.
 
 1. Run `sheprd machine list` and select the VM the user named, or an existing
    suitable VM. Check it with `sheprd machine agent NAME`. Use
-   `sheprd machine open NAME` only if it needs starting or resuming, or the
-   user wants to see it; guest commands do not need its tab focused.
+   `sheprd machine start NAME` to start or resume it without a tab.
+   `sheprd machine open NAME` adds a background tab when a display is wanted.
 2. Run installs, builds, tests, and diagnostics with
    `sheprd machine exec NAME -- COMMAND...`. Paths in that command belong
    to the guest. Quote shell arguments that must reach it without host
@@ -124,15 +129,9 @@ sheprd browser open ./mockup/index.html
 sheprd browser open http://localhost:3000
 ```
 
-- A local file opens in a split next to your terminal: the user sees both,
-  and the keyboard stays with your pane, so they can keep talking to you
-  while the page updates. Later files you open join the same split. If your
-  terminal is not on screen, Sheprd opens a tab instead and reports that fallback.
-- A web address opens as a tab in your own workspace (`HERDR_WORKSPACE_ID`,
-  which Herdr sets in every pane, or the workspace of your Herdr 2 tab). It
-  stays in the background until the user selects it.
-- Add `--tab` to open a file as a tab instead, or `--beside` to put a web
-  address in the split.
+- Files and web addresses open in a background tab of your workspace.
+- Use `--beside` when the user asks for a split, or `--focus` when they
+  ask you to switch to the page.
 - Relative paths (`./mockup/index.html`) and absolute paths
   (`/tmp/mockup/index.html`) are supported by the local CLI. The address bar
   shows the canonical file path, even though the page loads through Sheprd's
@@ -282,9 +281,9 @@ The commands exit with:
 | 7 | Sheprd did not answer in time | Try again once |
 | 8 | Not available on this platform or this version | Print the URL or path for the user instead |
 
-A successful open means the tab was accepted, not that the page has finished
-loading. Before capturing a new page, focus its tab and wait for its expected
-content. `--no-focus` followed immediately by a capture can return a blank page.
+Use `browser text` or `browser screenshot` to inspect a page in the background.
+If the page has never loaded and its Mac window is inactive, the command
+reports busy. Leave focus with the user.
 If the user sees blank content but `browser text` and `browser screenshot`
 return the expected page, do not rewrite a valid local path or claim the page
 is visible: those commands inspect WebKit, not the composited desktop window.
@@ -327,21 +326,28 @@ are returned (WSL maps the saved artifact). If transfer is unavailable or fails,
 the app warns and returns textual notes without unreadable local paths. SSH/cloud
 screenshot transfer currently requires a Linux or macOS desktop client.
 
-The remote Herdr 2 shim also supports `worktree status|mute|unmute|list`,
+The remote Herdr 2 shim also supports `tab [list]`,
+`tab close-finished [ID...] [--dry-run]`, `worktree status|mute|unmute|list`,
 `worktree create [BRANCH]`, `worktree open|delete`, `notes list|get|set|clear`,
 `scripts setup|run`, `checkpoint restore [ID]`, `teleport --to HOST`, and
 `fan-out PROMPT [--agent KIND[:N]]...`. These require Python 3 and a driving
 tab in a connected window. `--window ID` must name a window holding that
 terminal on that host; dialogs require its host selected and retain normal
-confirmation/trust. Remote `notes list` lists only that host's notes.
+confirmation/trust. Remote `tab list` and `tab close-finished` are strictly
+scoped to the caller's workspace and host, protect the caller's own tab,
+revalidate authoritative live agent status (`done` while running) immediately
+before closing without changing focus, and report closed and skipped tabs with
+reasons; arbitrary `tab focus`/`tab close` remain unsupported on the shim.
+Remote `notes list` lists only that host's notes.
 Replies confirm preparation, not the user's approval. After timeout or
 cancellation, inspect the app before retrying: the request is never replayed
 automatically, and an already launched trusted script cannot be undone by
 cancelling its reply. Checkpoint reads/diffs and `scripts list` need the full
 CLI installed on the host.
 
-On Linux the app has no embedded browser yet: web pages open in the system
-browser, and local files and annotations are not available.
+On Linux, background web tabs offer a button to open the system browser.
+An explicit `--focus` opens the web address there immediately. Local files
+and annotations require an embedded browser.
 
 Run `sheprd browser --help` for the full usage.
 
@@ -418,7 +424,7 @@ screencast or a sequence of screenshot/click commands:
    both VMs, and retry while needed. Give a chat progress update at least once
    a minute; do not leave the user guessing whether the agent stopped.
 5. Once reserved, tell the user which VM you acquired and what you are testing,
-   then `sheprd machine open NAME` and use its guest commands normally.
+   then `sheprd machine start NAME` and use its guest commands normally.
 6. Always `sheprd machine release NAME` when finished, including after a failed
    test. Stop any background guest jobs you started before releasing.
 
@@ -462,6 +468,18 @@ unless they ask for another:
   (`ps -o args= -p $PPID` from your shell usually shows your command line),
   with `herdr`.
 
+## Coordinating edits with file locks
+
+When multiple tabs work inside the same checkout, use `sheprd lock` to prevent conflicting file edits and `.git/index` races:
+
+- Claim all files or folders for a multi-file refactor atomically up front:
+  `sheprd lock claim src/a.rs src/b.rs --wait 60 --reason "refactor"`
+- Claim the whole checkout before repo-wide Git writes (`git add`, `git commit`, `git rebase`, `git checkout`) or full test suites:
+  `sheprd lock claim --all --wait 60 --reason "git commit"`
+- Release your leases as soon as you finish: `sheprd lock release --all` (explicit claims survive across turns for 15 idle minutes; automatic hook locks release at turn end).
+- Inspect who holds what with `sheprd lock list` or `sheprd lock check PATH...`.
+- If `sheprd lock claim` fails with exit 6 and `code: "deadlock"`, do **not** spin-retry immediately while holding conflicting locks — either release your held locks (`sheprd lock release --all`), finish and release the files the other tab is waiting on first, or ask the user to coordinate. If an automatic hook reports that a file changed while you waited, re-read that file before re-applying your edit.
+
 ## More of Sheprd from the command line
 
 The same executable drives the rest of Sheprd's own features. For Herdr 1,
@@ -479,14 +497,17 @@ what Sheprd shows or keeps.
 | Open px0 to browse, edit, or review your local checkout (macOS/Windows) | `sheprd px0 open` |
 | Get notes the user sent this pane (pages, reviews, terminals) | `sheprd feedback --wait 600` |
 | Label related agents or worktrees for the iOS agent list | `sheprd labels add TAG`, `sheprd labels add TAG --worktree`, `sheprd labels rename OLD NEW`, `sheprd labels remove TAG` |
+| Coordinate concurrent edits or Git writes across tabs sharing a checkout (atomic multi-path claims + deadlock detection) | `sheprd lock claim PATH... --wait 60`, `sheprd lock claim --all --wait 60`, `sheprd lock release --all`, `sheprd lock list`, `sheprd lock check PATH...` |
 | Find what earlier agents learned about this repository, before a task | `sheprd memory index`, `sheprd memory search WORDS` |
 | Leave what you learned for the next agent in any worktree or tab | `sheprd memory add --kind gotcha TEXT` (`--branch` for this branch only) |
 | Keep a note on this worktree (repository and branch) | `sheprd notes set waiting on CI` |
 | Silence this worktree's notifications | `sheprd worktree mute` |
 | List app-kept Git workspaces on your host | `sheprd worktree list` |
+| List named project groups on the local Moonframe desktop | `sheprd worktree groups --json` |
 | Review creating, opening, or deleting an app-kept worktree | `sheprd worktree create [BRANCH]`, `sheprd worktree open`, `sheprd worktree delete` (confirm in Sheprd) |
 | Silence a whole host's notifications | `sheprd host mute studio` |
-| Update the Sheprd app on another machine (the user confirms in Sheprd) | `sheprd host update studio` |
+| Keep a host (or a whole tag group) listed but stop connecting to it, then reconnect | `sheprd host pause studio`, `sheprd host resume studio`, `sheprd host pause --tag work`, `sheprd host resume --tag work` |
+| Update the Sheprd app on another machine, everywhere, or across the whole fleet (the user confirms once in Sheprd) | `sheprd host update studio`, `sheprd host update --all`, `sheprd fleet update` |
 | Save the working tree before a risky change, and compare later | `sheprd checkpoint create before refactor`, `sheprd checkpoint diff ID` |
 | Your branch's pull request, its checks, and (with your workspace focused) its comments | `sheprd pr`, `sheprd pr checks`, `sheprd pr comments` |
 | Ask to create your branch's pull request without `gh` credentials; focus the local checkout and your core pane first, then the user clicks Create pull request in Sheprd | `sheprd pr create`; only opens the native action, does not submit or return a PR URL; after confirmation use `sheprd pr` and `sheprd chat pr add URL` |
@@ -507,7 +528,8 @@ what Sheprd shows or keeps.
 | List a pull request you changed without `gh` in your chat's side rail (`gh pr` commands show there on their own) | `sheprd chat pr add https://github.com/OWNER/REPO/pull/N`; `sheprd chat pr` lists them |
 | Move a terminal agent into a native chat, keeping its conversation (an agent that is idle, in another pane) | `sheprd chat convert --pane ID`, then `sheprd chat` for its status |
 | Render existing Linux Codex/Claude conversations in their current panes | `sheprd config set chat.render_existing true` (needs `features.acp_chats`, on by default); `chat status --json` reports the session and input mode |
-| List or focus the app's windows and its own tabs | `sheprd window`, `sheprd tab`, `sheprd tab focus ID` |
+| List or focus the app's windows and its own tabs | `sheprd window`, `sheprd tab`, `sheprd tab list --workspace`, `sheprd tab focus ID` |
+| Close only definitively finished Herdr 2 agent tabs in your workspace without changing focus | `sheprd tab close-finished [ID...] [--dry-run]` |
 | Read the alerts the user may have missed | `sheprd window alerts` |
 | Block until something happens in the app | `sheprd wait tab-closed ID --timeout 600`, `sheprd events --follow` |
 | Read or change a Sheprd setting | `sheprd config get KEY`, `sheprd config set KEY VALUE` |
@@ -523,15 +545,20 @@ what Sheprd shows or keeps.
 | Check remote control and its daemon-host network interfaces, or pair a phone (Tailscale preferred; optionally choose an origin from status) | `sheprd remote status`, `sheprd remote pair [--address HTTPS_ORIGIN]` |
 | Check whether iPhone pushes go out (off, or through the push relay) and whether the last ones worked, here and on each linked host; read-only, the user turns the push relay off or on in Settings | `sheprd remote push-status --json` |
 | Check that iPhone notifications arrive: send each paired phone a test alert through the push relay | `sheprd remote test-push --json` |
-| See the user's fleet of computers and phones and which hosts each reaches, ask to remove one, invite the computers this Sheprd reaches, or join another computer's fleet (the user confirms in Settings > Fleet) | `sheprd fleet status --json`, `sheprd fleet remove MEMBER`, `sheprd fleet invite --all`, `sheprd fleet join [MACHINE]` |
+| See the user's fleet of computers and phones and which hosts each reaches, ask to remove one, invite the computers this Sheprd reaches, join another computer's fleet, or update Sheprd across the fleet (the user confirms in Sheprd) | `sheprd fleet status --json`, `sheprd fleet remove MEMBER`, `sheprd fleet invite --all`, `sheprd fleet join [MACHINE]`, `sheprd fleet update` |
+| Link a screencast or document in a conversation for iPhone or iPad | Run `sheprd phone share FILE` on the computer serving the chat. Put the returned URL in a Markdown link. Opening it downloads the file. |
 | Bring the user to a screen in the Sheprd phone app (your chat, a terminal, a workspace or its changes, a tab), read which screen it shows, or put a note in front of them there; only while the app is open and they allowed agents on this computer | `sheprd phone open`, `sheprd phone open changes`, `sheprd phone state --json`, `sheprd phone show TEXT` |
+| Change a Luau screen of the phone app while it runs and check it landed (a debug build of the app only) | `sheprd phone luau ios/Luau/pull-requests --watch`, `sheprd phone luau DIR --reset`, `sheprd phone snapshot --out /tmp/phone.jpg` then read the picture |
 | Add another computer running Sheprd on any network from its pairing link (piped on stdin, never an argument); the user clicks Pair | `sheprd remote add-link < FILE` |
 | Keep this computer's listen token for a private relay (piped on stdin, never an argument), or forget it | `sheprd remote relays token ENDPOINT < FILE`, `sheprd remote relays token ENDPOINT --clear` |
+| List active read-only shared sessions, or open the Share this session dialog for the user to preview and confirm | `sheprd remote shares --json`, `sheprd remote share [--pane ID]` |
+| Open speaking voice settings to connect or preview a provider | `sheprd ui settings voice`, `sheprd phone open settings voice --device ID` |
 | Point out a Settings control with a persistent explanation on desktop or phone | `sheprd ui settings --json`, `sheprd ui guide TEXT --highlight ROW_ID`, `sheprd phone targets --json`, `sheprd phone guide TEXT --highlight TARGET --device ID` |
+| Trigger a persistent window modal, global always-on-top YubiKey/urgent HUD, secret-safe vault prompt, floating progress pill, runbook, drop-zone, mini-diff, spotlight, or semantic cue | `sheprd modal show\|urgent --title "..."`, `sheprd modal secret --key K --dest env-file:.env.local`, `sheprd modal progress --title "..." --percent 68`, `sheprd modal clear` |
 | Keep the machine awake during a long job | `sheprd caffeine on --for 2h` |
 | Check whether the app runs, and which windows and hosts it has | `sheprd status` |
 
-Phone commands accept `--device ID` (or a unique name). Each native phone
+Phone control commands accept `--device ID` (or a unique name). Each native phone
 message's Sheprd note gives its authenticated device ID: pass that ID on
 every phone control command. A later message can come from
 a different phone or the desktop; use the latest message's target, never

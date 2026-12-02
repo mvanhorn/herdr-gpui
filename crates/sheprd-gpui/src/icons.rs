@@ -21,6 +21,7 @@ macro_rules! agent_icons {
 
             pub(crate) fn from_identity(identity: Option<&str>) -> Self {
                 match identity {
+                    Some("antigravity") => Self::Antigravity,
                     $(Some($label) => Self::$variant,)+
                     _ => Self::Generic,
                 }
@@ -321,15 +322,20 @@ embedded_icons! {
     "github.svg",
     "gitlab.svg",
     "globe.svg",
+    "hand.svg",
     "issue.svg",
     "keyboard.svg",
+    "link.svg",
     "lock.svg",
+    "mic-off.svg",
+    "mic.svg",
     "more.svg",
     "network/tailscale.svg",
     "note.svg",
     "panel-left.svg",
     "panel-right.svg",
     "pass.svg",
+    "pause.svg",
     "pencil.svg",
     "phone.svg",
     "play.svg",
@@ -347,9 +353,12 @@ embedded_icons! {
     "star-full.svg",
     "star.svg",
     "status-bar.svg",
+    "status-closed.svg",
     "status-orbit.svg",
     "status-orca-blocked.svg",
     "status-orca-working.svg",
+    "steer.svg",
+    "stop.svg",
     "tabs.svg",
     "teleport-back.svg",
     "teleport.svg",
@@ -358,11 +367,12 @@ embedded_icons! {
     "trash.svg",
     "user.svg",
     "vscode.svg",
+    "waveform.svg",
     "whitespace.svg",
     "window-maximize.svg",
     "window-minimize.svg",
     "window-restore.svg",
-    "x.svg",
+    "x-logo.svg",
     "zoom.svg",
     // keep-sorted end
 }
@@ -490,12 +500,15 @@ mod tests {
             Some("future-agent"),
             Some("Claude Code"),
             Some("kiro-cli"),
-            Some("antigravity"),
             Some(""),
             None,
         ] {
             assert_eq!(AgentIcon::from_identity(identity), AgentIcon::Generic);
         }
+        assert_eq!(
+            AgentIcon::from_identity(Some("antigravity")),
+            AgentIcon::Antigravity
+        );
         assert!(Icons.load(AgentIcon::Generic.path()).unwrap().is_some());
     }
 }

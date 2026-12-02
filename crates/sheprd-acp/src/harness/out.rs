@@ -64,6 +64,15 @@ pub(crate) fn failure(message: impl Into<String>) -> wire::Error {
     wire::Error::new(-32603, message)
 }
 
+/// The failure of a turn the agent could not take signed out, which the
+/// session words with how to sign in. `reason` is why, in the agent's words;
+/// its own advice, such as a `/login` a chat cannot run, is left out.
+pub(crate) fn sign_in(reason: impl Into<String>) -> wire::Error {
+    let mut error = wire::Error::auth_required();
+    error.message = reason.into();
+    error
+}
+
 /// A text block of tool call content.
 pub(crate) fn text(text: &str) -> wire::ToolCallContent {
     wire::ToolCallContent::Content(wire::Content::new(wire::ContentBlock::Text(
@@ -72,9 +81,12 @@ pub(crate) fn text(text: &str) -> wire::ToolCallContent {
 }
 
 /// The capabilities every translator offers: pictures and files in prompts,
-/// and continuing a session.
+/// continuing a session, and steering a running turn.
 pub(crate) fn initialized() -> Result<Value, wire::Error> {
+    let mut meta = serde_json::Map::new();
+    meta.insert(super::steer::CAPABILITY.to_owned(), Value::Bool(true));
     let capabilities = wire::AgentCapabilities::new()
+        .meta(meta)
         .load_session(true)
         .prompt_capabilities(
             wire::PromptCapabilities::new()

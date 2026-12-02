@@ -17,22 +17,35 @@ use crate::{
     harness::{
         Out, Translator, out,
         out::{failure, reply, to_value},
+        steer as steering,
     },
     project::{STOP_METHOD, Tag},
     rpc::Inbound,
 };
 
 mod progress;
+mod steer;
 
 /// What a control request this side sent is waiting for.
 #[derive(Debug)]
 enum Control {
-    Effort { acp: wire::RequestId, level: String },
+    Effort {
+        acp: wire::RequestId,
+        level: String,
+    },
     Initialize,
     Interrupt,
-    Mode { acp: wire::RequestId, mode: String },
-    Model { acp: wire::RequestId, value: String },
+    Mode {
+        acp: wire::RequestId,
+        mode: String,
+    },
+    Model {
+        acp: wire::RequestId,
+        value: String,
+    },
     StopTask,
+    /// `cancel_async_message` of a steered prompt.
+    Withdraw(uuid::Uuid),
 }
 
 /// A tool call of the running turn.
@@ -78,6 +91,10 @@ pub(super) struct Bridge {
     /// The running `session/prompt`, answered by Claude's `result`.
     prompt: Option<wire::RequestId>,
     session: String,
+    /// Claude answered the running turn that it is not signed in.
+    signed_out: bool,
+    /// Prompts steered into the turn that Claude has not taken yet.
+    steers: Vec<uuid::Uuid>,
     /// Messages whose text came in pieces, so the whole message that follows
     /// is not shown again.
     streamed: HashSet<String>,
@@ -100,6 +117,8 @@ impl Bridge {
             progress: progress::Progress::default(),
             prompt: None,
             session,
+            signed_out: false,
+            steers: Vec::new(),
             streamed: HashSet::new(),
             tasks: Tasks::default(),
         }
@@ -169,6 +188,12 @@ impl Translator for Bridge {
                 .get("event")
                 .map(|event| self.stream(event))
                 .unwrap_or_default(),
+            // Its "Please run /login" cannot be done in a chat; the turn's
+            // failure says how to sign in instead.
+            Some("assistant") if field("error") == Some(SIGNED_OUT) => {
+                self.signed_out = true;
+                Vec::new()
+            }
             Some("assistant") => self.assistant(message.get("message")),
             Some("user") => self.user(message),
             Some("result") => self.result(message),
@@ -189,6 +214,7 @@ impl Bridge {
                 _ => self.opened(id),
             },
             "session/prompt" => self.prompt(id, params),
+            steering::METHOD => self.steer(id, params),
             "session/set_mode" => {
                 let Ok(request) = serde_json::from_value::<wire::SetSessionModeRequest>(params)
                 else {
@@ -241,7 +267,9 @@ impl Bridge {
             return Vec::new();
         }
         self.interrupted = true;
-        vec![self.control(json!({"subtype": "interrupt"}), Control::Interrupt)]
+        let mut outs = self.withdraw_steers();
+        outs.push(self.control(json!({"subtype": "interrupt"}), Control::Interrupt));
+        outs
     }
 
     /// Asks Claude Code to end a task; its notification says how it ended.
@@ -333,6 +361,10 @@ impl Bridge {
                 outs
             }
             Control::Interrupt => Vec::new(),
+            Control::Withdraw(id) => {
+                self.withdrawn(id, &result);
+                Vec::new()
+            }
             Control::StopTask => result
                 .err()
                 .map(|message| {
@@ -645,6 +677,9 @@ impl Bridge {
     }
 
     fn user(&mut self, envelope: &Value) -> Vec<Out> {
+        if envelope.get("isReplay") == Some(&Value::Bool(true)) {
+            return self.replayed(envelope);
+        }
         let Some(message) = envelope.get("message") else {
             return Vec::new();
         };
@@ -748,7 +783,9 @@ impl Bridge {
             }
             (false, subtype) => Err(error_text(message, subtype)),
         };
+        let continues = self.turn_continues();
         self.interrupted = false;
+        let signed_out = std::mem::take(&mut self.signed_out);
         // A background task can outlive this prompt; a call's heartbeat cannot.
         outs.extend(self.progress.flush(&self.session));
         for id in self.calls.keys() {
@@ -763,6 +800,11 @@ impl Bridge {
         self.calls.clear();
         self.streamed.clear();
         self.message = None;
+        if continues {
+            self.prompt = Some(id);
+            outs.extend(self.continued(stop.err()));
+            return outs;
+        }
         let result = match stop {
             Ok(stop) => to_value(&wire::PromptResponse::new(stop)).map(|mut response| {
                 if let Some(tokens) = tokens(message) {
@@ -770,6 +812,7 @@ impl Bridge {
                 }
                 response
             }),
+            Err(message) if signed_out => Err(out::sign_in(signed_out_reason(&message))),
             Err(message) => Err(failure(message)),
         };
         outs.push(reply(id, result));
@@ -796,6 +839,19 @@ fn local_output(text: &str) -> Option<&str> {
         .strip_suffix("</local-command-stdout>")?
         .trim();
     (!inner.is_empty()).then_some(inner)
+}
+
+/// The `error` of the reply Claude makes up when it has no credentials, or
+/// they were refused.
+const SIGNED_OUT: &str = "authentication_failed";
+
+/// Why Claude is signed out, without its advice to run `/login`.
+fn signed_out_reason(text: &str) -> &str {
+    text.split(" · ")
+        .next()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("Not logged in")
 }
 
 fn error_text(message: &Value, subtype: Option<&str>) -> String {

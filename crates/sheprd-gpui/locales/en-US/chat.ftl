@@ -37,10 +37,24 @@ chat-needs-input = Needs input
 # $count is how many windows show this chat.
 chat-watching = { $count } watching
 chat-reconnecting = Reconnecting…
+chat-share = Share
+chat-sharing = Sharing
 chat-show-chat = Chat
 chat-jump-to-end = Scroll to the latest message
 chat-jump-waiting = New output below
 chat-pinned-prompt = Go to this prompt
+
+# The center of a connected chat before its first message arrives.
+chat-empty-starting-title = Starting your agent
+chat-empty-starting-hint = Your agent is getting ready. Its replies will appear here.
+chat-empty-working-title = Your agent is working
+chat-empty-working-hint = Its first reply will appear here.
+chat-empty-ended-title = No conversation yet
+chat-empty-ended-hint = The agent stopped before the conversation began.
+chat-empty-title = Start a conversation
+chat-empty-prompt-hint = Ask a question or describe a task in the composer below.
+chat-empty-terminal-hint = Type in the agent's terminal to begin a conversation.
+chat-empty-read-only-hint = This chat cannot take prompts; its conversation will appear here.
 
 # The composer.
 chat-composer-placeholder = Message the agent — / for commands, Shift-Enter for a new line
@@ -61,6 +75,7 @@ chat-files-attach = Attach
 # $error says why, in the system's or the app's words.
 chat-files-not-attached = Files not attached: { $error }
 chat-image-not-attached = Image not attached: { $error }
+chat-text-not-attached = Pasted text not attached: { $error }
 chat-files-too-many = A prompt takes at most { $count } files
 chat-files-copying = Files are still being copied; send once they are attached
 chat-prompt-too-long = The prompt is longer than the agent accepts
@@ -83,9 +98,14 @@ chat-you = You
 chat-delivered = Delivered
 chat-typing = typing…
 chat-queued = Queued
+chat-steering = Steering
+chat-held = Held
+chat-send-now = Send now
+chat-steer-hint = Steer the current turn with this message
 chat-working = Working
 chat-working-writing = Writing
 chat-working-thinking = Thinking
+chat-working-waiting = Waiting for background work
 # What the agent is doing now: one of the words above, or the step it runs.
 chat-working-doing = { $doing }…
 # What a running step works on, when it names a file.
@@ -101,6 +121,27 @@ chat-working-hidden = { $count ->
     [one] { $count } more step not shown
    *[other] { $count } more steps not shown
 }
+# A step that waits on something by checking it again and again, such as a
+# loop that sleeps between runs of `gh pr checks`, says what it waits for.
+chat-poll-checks = Waiting for CI checks on #{ $number }
+chat-poll-checks-any = Waiting for CI checks
+# $run is a CI run's number.
+chat-poll-run = Waiting for CI run { $run }
+chat-poll-run-any = Waiting for a CI run
+chat-poll-pull = Waiting on pull request #{ $number }
+# $address is a server's host and path, such as localhost:8080/health.
+chat-poll-address = Waiting for { $address }
+chat-poll-path = Waiting for { $path }
+# $command is the check the agent repeats, in its own words.
+chat-poll-command = Waiting on { $command }
+# Nothing says what for: the step only pauses.
+chat-poll-pause = Waiting
+# How often it checks, as "every 1m".
+chat-poll-every = every { $interval }
+# How long it has waited of the most the command lets it, as "8m 25s of 9m".
+chat-poll-progress = { $elapsed } of { $limit }
+chat-poll-minutes = { $minutes }m
+chat-poll-hours = { $hours }h
 chat-answer-cut = The rest of this answer is too long to show here; Copy takes all of it.
 
 # Copy buttons and what their flash says.
@@ -188,9 +229,11 @@ chat-picture-web = A picture on the web
 # $host is the web server the picture comes from.
 chat-picture-web-warning = Loading it tells { $host } this machine's address
 chat-picture-load = Load from { $host }
-chat-visual-drawing = Drawing diagram…
 chat-visual-loading = Loading image…
-chat-visual-not-drawn = Not drawn: { $error }
+# The two halves of a Mermaid or Graphviz diagram's switch: the drawn
+# diagram, and the text it was drawn from.
+chat-diagram-show-diagram = Diagram
+chat-diagram-show-source = Source
 chat-visual-image-failed = [image] { $error }
 # A code block with no language named.
 chat-code = Code
@@ -209,6 +252,7 @@ chat-rail-changed = Changed
 chat-rail-pull-requests = Pull requests
 chat-rail-subagents = Sub-agents
 chat-rail-shells = Shells
+chat-rail-tasks = Tasks
 chat-rail-monitors = Monitors
 chat-rail-running = { $count } running
 chat-rail-ended = { $count } ended
@@ -226,8 +270,8 @@ chat-running-subagents = { $count ->
    *[other] { $count } sub-agents
 }
 chat-running-shells = { $count ->
-    [one] { $count } background shell
-   *[other] { $count } background shells
+    [one] { $count } shell
+   *[other] { $count } shells
 }
 chat-running-monitors = { $count ->
     [one] { $count } monitor
@@ -269,4 +313,13 @@ chat-form-not-ready = The agent is not ready to receive this form
 chat-form-busy = Finish your current message before sending this form
 
 chat-file-open = Open
+# Selects the attachment in Finder (macOS) or its folder elsewhere.
+chat-file-reveal = Show in Finder
+chat-file-reveal-folder = Show in Folder
 chat-file-on-host = File on the agent’s computer
+
+chat-viewer-previous = Previous
+chat-viewer-next = Next
+
+chat-open-message-text = Open full message as a text file
+chat-message-file-error = Could not save the message as a text file: { $error }

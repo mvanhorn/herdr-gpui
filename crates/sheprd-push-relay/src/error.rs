@@ -16,8 +16,12 @@ pub enum Error {
         source: io::Error,
     },
     #[error(transparent)]
-    Dashboard(#[from] sheprd_dashboard::Error),
-    #[error("{} has no APNs config", path.display())]
+    Dashboard(#[from] sheprd_relay::ops::Error),
+    #[error("APNs and FCM configs disagree on sandbox mode")]
+    EnvironmentMismatch,
+    #[error(transparent)]
+    Fcm(#[from] crate::fcm::Error),
+    #[error("{} has no APNs or FCM config", path.display())]
     NoApnsConfig { path: PathBuf },
     #[cfg(not(feature = "postgres"))]
     #[error("this relay was built without Postgres")]

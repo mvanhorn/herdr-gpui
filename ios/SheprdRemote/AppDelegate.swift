@@ -104,7 +104,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
         if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
             let name = model.computers.first { $0.fingerprint == Fingerprint(computer) }?.name ?? ""
             let terminal = info[AlertKeys.terminal] as? Bool ?? false
-            model.open(ChatLink(computer: name, computerId: computer, pane: pane, terminal: terminal).url)
+            let question = (info[AlertKeys.question] as? Data)
+                .flatMap { try? JSONDecoder().decode(Permission.self, from: $0) }
+            model.open(
+                ChatLink(computer: name, computerId: computer, pane: pane, terminal: terminal).url,
+                question: question
+            )
+            return
+        }
+        if response.actionIdentifier == AlertPresentation.openPullRequestAction {
+            if let address = info[AlertKeys.pullRequest] as? String, let pull = AlertPullRequest(address) {
+                model.openPullRequest(pull)
+            }
             return
         }
         let permission = (info[AlertKeys.permission] as? NSNumber).map { PermissionId($0.uint64Value) }
